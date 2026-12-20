@@ -1,0 +1,11 @@
+data/
+core/
+release/
+assets/*.ico
+*.exe
+*.pdb
+*.log
+*.careybackup
+.vs/
+bin/
+obj/

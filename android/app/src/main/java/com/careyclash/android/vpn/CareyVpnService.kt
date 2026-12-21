@@ -27,15 +27,20 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.BufferedReader
 import java.io.File
+import java.io.InputStreamReader
+import java.util.concurrent.CopyOnWriteArrayList
 
 class CareyVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var mihomoProcess: Process? = null
+    private var logReaderJob: Job? = null
     private var monitorJob: Job? = null
     private val api = MihomoApiClient()
+    private val recentLogs = CopyOnWriteArrayList<String>()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -71,57 +76,97 @@ class CareyVpnService : VpnService() {
         super.onDestroy()
     }
 
+    private fun appendLog(line: String) {
+        val clean = line.trim()
+        if (clean.isEmpty()) return
+        recentLogs.add(clean)
+        while (recentLogs.size > 30) {
+            recentLogs.removeAt(0)
+        }
+        VpnStateHolder.update { it.copy(coreLogs = recentLogs.toList()) }
+    }
+
     private suspend fun startVpnInternal() {
         val repo = SettingsRepository(this)
         val settings = repo.load()
         val builder = ConfigBuilder(this)
+        recentLogs.clear()
 
         VpnStateHolder.update {
             it.copy(
                 connectionState = ConnectionState.CONNECTING,
                 errorMessage = "",
-                statusMessage = "Starting Mihomo core..."
+                statusMessage = "Starting Mihomo core...",
+                coreLogs = emptyList()
             )
         }
 
         try {
-            // 1. Ensure runtime config & tun2socks config exist
+            // 1. Extract bundled offline GeoIP databases so Mihomo NEVER hangs downloading on startup
+            builder.ensureGeoAssetsExtracted()
+
+            // 2. Ensure runtime config & tun2socks config exist
             val (_, primaryGroup, mode) = builder.rebuildFromSaved(settings)
             builder.writeTun2SocksConfig()
 
-            // 2. Locate native Mihomo binary extracted to nativeLibraryDir
+            // 3. Locate native Mihomo binary extracted to nativeLibraryDir
             val mihomoBin = File(applicationInfo.nativeLibraryDir, "libmihomo.so")
             if (!mihomoBin.exists()) {
                 throw IllegalStateException("Mihomo core binary (libmihomo.so) not found in nativeLibraryDir.")
             }
+            if (!mihomoBin.canExecute()) {
+                mihomoBin.setExecutable(true, false)
+            }
 
-            // 3. Spawn Mihomo process
+            // 4. Spawn Mihomo process & drain stdout/stderr continuously so pipe NEVER blocks
             stopMihomoProcess()
             val pb = ProcessBuilder(
                 mihomoBin.absolutePath,
                 "-d", builder.mihomoDir.absolutePath,
                 "-f", builder.runtimeConfigFile.absolutePath
             )
+            pb.directory(builder.mihomoDir)
             pb.redirectErrorStream(true)
-            mihomoProcess = pb.start()
+            val proc = pb.start()
+            mihomoProcess = proc
 
-            // 4. Wait for Mihomo REST API on 127.0.0.1:9090
+            logReaderJob = scope.launch {
+                try {
+                    BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+                        var line: String?
+                        while (reader.readLine().also { line = it } != null) {
+                            line?.let { appendLog(it) }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+
+            // 5. Wait up to 10s for Mihomo REST API on 127.0.0.1:9090 (fail fast if process exits!)
             var ready = false
             var coreVer = ""
-            repeat(25) {
+            for (attempt in 1..40) {
                 val ver = api.getVersion()
                 if (!ver.isNullOrBlank()) {
                     coreVer = ver
                     ready = true
-                    return@repeat
+                    break
                 }
-                delay(200)
+                if (!proc.isAlive) {
+                    delay(150) // let log reader flush final error lines
+                    val exitCode = try { proc.exitValue() } catch (_: Exception) { -1 }
+                    val tail = recentLogs.takeLast(3).joinToString(" | ").ifBlank { "exit code $exitCode" }
+                    throw IllegalStateException("Mihomo exited ($exitCode): $tail")
+                }
+                delay(250)
             }
             if (!ready) {
-                throw IllegalStateException("Mihomo core failed to listen on 127.0.0.1:9090.")
+                val tail = recentLogs.takeLast(3).joinToString(" | ")
+                val detail = if (tail.isNotBlank()) " ($tail)" else ""
+                throw IllegalStateException("Mihomo core failed to listen on 127.0.0.1:9090$detail")
             }
 
-            // 5. Establish Android TUN interface (disallowing our own app prevents Mihomo loop!)
+            // 6. Establish Android TUN interface (disallowing our own app prevents Mihomo loop!)
             val vpnBuilder = Builder()
                 .setSession("CareyClash")
                 .setMtu(8500)
@@ -137,7 +182,7 @@ class CareyVpnService : VpnService() {
                 ?: throw IllegalStateException("Android VPN permission not granted or revoked.")
             vpnInterface = pfd
 
-            // 6. Start hev-socks5-tunnel bridging TUN fd <-> Mihomo SOCKS5 127.0.0.1:7890
+            // 7. Start hev-socks5-tunnel bridging TUN fd <-> Mihomo SOCKS5 127.0.0.1:7890
             val started = TProxyService.TProxyStartService(
                 builder.tun2SocksConfigFile.absolutePath,
                 pfd.fd
@@ -146,7 +191,7 @@ class CareyVpnService : VpnService() {
                 throw IllegalStateException("Failed to start hev-socks5-tunnel bridge.")
             }
 
-            // 7. Restore user's locked AI & Download nodes
+            // 8. Restore user's locked AI & Download nodes
             if (settings.selectedDownloadNode.isNotBlank()) {
                 api.selectNode(primaryGroup, settings.selectedDownloadNode)
             }
@@ -155,6 +200,8 @@ class CareyVpnService : VpnService() {
             }
 
             val (primarySnap, aiSnap) = api.getGroupSnapshots(primaryGroup, settings.aiGroupName)
+            val activeAi = aiSnap?.now ?: settings.selectedAiNode
+            val activeDl = primarySnap?.now ?: settings.selectedDownloadNode
 
             VpnStateHolder.update {
                 it.copy(
@@ -164,16 +211,23 @@ class CareyVpnService : VpnService() {
                     dualChannelMode = mode,
                     activeDownloadGroup = primarySnap?.name ?: primaryGroup,
                     activeAiGroup = aiSnap?.name ?: settings.aiGroupName,
-                    currentDownloadNode = primarySnap?.now ?: settings.selectedDownloadNode,
-                    currentAiNode = aiSnap?.now ?: settings.selectedAiNode,
+                    currentDownloadNode = activeDl,
+                    currentAiNode = activeAi,
                     downloadNodes = primarySnap?.nodes ?: emptyList(),
                     aiNodes = aiSnap?.nodes ?: emptyList(),
                     coreVersion = coreVer
                 )
             }
 
-            val notifText = "AI: ${aiSnap?.now?.ifBlank { "-" } ?: "-"}  •  DL: ${primarySnap?.now?.ifBlank { "-" } ?: "-"}"
+            val notifText = "AI: ${activeAi.ifBlank { "-" }}  •  DL: ${activeDl.ifBlank { "-" }}"
             startForegroundCompat(notifText)
+
+            // Quick background delay check for the two active nodes so Home cards show live ms
+            scope.launch {
+                val aiMs = if (activeAi.isNotBlank() && !activeAi.equals("DIRECT", true)) api.testNodeDelay(activeAi) else -1
+                val dlMs = if (activeDl.isNotBlank() && !activeDl.equals("DIRECT", true)) api.testNodeDelay(activeDl) else -1
+                VpnStateHolder.update { it.copy(aiDelayMs = aiMs, downloadDelayMs = dlMs) }
+            }
 
             startTrafficMonitor()
         } catch (e: Exception) {
@@ -182,7 +236,8 @@ class CareyVpnService : VpnService() {
                 it.copy(
                     connectionState = ConnectionState.DISCONNECTED,
                     errorMessage = e.message ?: "Failed to start CareyClash VPN",
-                    statusMessage = ""
+                    statusMessage = "",
+                    coreLogs = recentLogs.toList()
                 )
             }
             stopSelf()
@@ -234,12 +289,16 @@ class CareyVpnService : VpnService() {
             it.copy(
                 connectionState = ConnectionState.DISCONNECTED,
                 traffic = TrafficStats(),
+                aiDelayMs = -1,
+                downloadDelayMs = -1,
                 statusMessage = ""
             )
         }
     }
 
     private fun stopMihomoProcess() {
+        logReaderJob?.cancel()
+        logReaderJob = null
         try {
             mihomoProcess?.destroy()
         } catch (_: Exception) {

@@ -18,8 +18,8 @@ data class AppSettings(
     val selectedDownloadNode: String = "",
     val selectedAiNode: String = "",
     val routingMode: String = "rule", // rule, global, direct
-    val themeMode: String = "system", // system, light, dark
-    val language: String = "en",      // en, zh
+    val themeMode: String = "light",  // light, dark, system
+    val language: String = "zh",      // zh, en
     val enableAiChainRelay: Boolean = true,
     val blockQuic: Boolean = true,
     val moduleAi: Boolean = true,
@@ -59,10 +59,13 @@ data class VpnUiState(
     val activeAiGroup: String = "CareyAI",
     val currentDownloadNode: String = "",
     val currentAiNode: String = "",
+    val aiDelayMs: Int = -1,
+    val downloadDelayMs: Int = -1,
     val downloadNodes: List<ProxyNode> = emptyList(),
     val aiNodes: List<ProxyNode> = emptyList(),
     val traffic: TrafficStats = TrafficStats(),
-    val coreVersion: String = ""
+    val coreVersion: String = "",
+    val coreLogs: List<String> = emptyList()
 )
 
 class SettingsRepository(context: Context) {
@@ -88,8 +91,8 @@ class SettingsRepository(context: Context) {
                 selectedDownloadNode = j.optString("selectedDownloadNode", ""),
                 selectedAiNode = j.optString("selectedAiNode", ""),
                 routingMode = j.optString("routingMode", "rule"),
-                themeMode = j.optString("themeMode", "system"),
-                language = j.optString("language", "en"),
+                themeMode = j.optString("themeMode", "light"),
+                language = j.optString("language", "zh"),
                 enableAiChainRelay = j.optBoolean("enableAiChainRelay", true),
                 blockQuic = j.optBoolean("blockQuic", true),
                 moduleAi = j.optBoolean("moduleAi", true),

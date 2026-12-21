@@ -46,6 +46,22 @@ class ConfigBuilder(private val context: Context) {
     val tun2SocksConfigFile: File
         get() = File(mihomoDir, "hev-socks5-tunnel.yml")
 
+    fun ensureGeoAssetsExtracted() {
+        val assetFiles = listOf("geoip.metadb", "Country.mmdb")
+        for (name in assetFiles) {
+            val dest = File(mihomoDir, name)
+            if (dest.exists() && dest.length() > 1024L) continue
+            try {
+                context.assets.open("mihomo/$name").use { input ->
+                    dest.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
     fun detectDualChannelMode(settings: AppSettings): DualChannelMode {
         if (!rawPrimarySubFile.exists() || rawPrimarySubFile.length() < 20L) {
             return DualChannelMode.NOT_CONFIGURED
@@ -72,7 +88,6 @@ class ConfigBuilder(private val context: Context) {
 
         val aiInput = settings.aiSubUrl.trim()
         var aiErr = ""
-        var aiSynced = false
         if (aiInput.isNotEmpty()) {
             try {
                 val aiRaw = if (aiInput.startsWith("http://", true) || aiInput.startsWith("https://", true)) {
@@ -82,7 +97,6 @@ class ConfigBuilder(private val context: Context) {
                 }
                 if (aiRaw.isNotBlank()) {
                     rawAiSubFile.writeText(aiRaw, Charsets.UTF_8)
-                    aiSynced = true
                 } else {
                     aiErr = "AI subscription returned empty"
                 }
@@ -90,7 +104,6 @@ class ConfigBuilder(private val context: Context) {
                 aiErr = e.message ?: "Network error"
             }
         } else {
-            // Single-Subscription mode: delete stale secondary AI subscription file so CareyAI reuses primary nodes
             if (rawAiSubFile.exists()) rawAiSubFile.delete()
         }
 
@@ -104,14 +117,14 @@ class ConfigBuilder(private val context: Context) {
                 "Dual-subscription channels synced: $count nodes (AI chain relay ready)."
             }
             aiInput.isEmpty() -> if (isZh) {
-                "单订阅双通道已启用：共 $count 个节点，AI 通道 (${settings.aiGroupName}) 已自动复用全部节点并关闭链式代理防自环，可与下载通道分别锁定不同节点。"
+                "单订阅双通道已启用：共 $count 个节点，AI 通道 (${settings.aiGroupName}) 已自动复用全部节点并关闭链式代理防自环。"
             } else {
-                "Single-subscription auto-reuse enabled: $count nodes. AI Channel (${settings.aiGroupName}) reuses all nodes without dialer-proxy (zero self-loop) for independent AI vs. Download locking."
+                "Single-subscription auto-reuse enabled: $count nodes. AI Channel (${settings.aiGroupName}) reuses all nodes without dialer-proxy (zero self-loop)."
             }
             else -> if (isZh) {
-                "主订阅已更新 ($count 节点)，AI 订阅拉取失败 ($aiErr)，已自动降级为单订阅双通道复用（防自环）。"
+                "主订阅已更新 ($count 节点)，AI 订阅拉取失败 ($aiErr)，已自动降级为单订阅双通道复用。"
             } else {
-                "Primary synced ($count nodes). AI sub failed ($aiErr) — fell back to single-sub auto-reuse (zero self-loop)."
+                "Primary synced ($count nodes). AI sub failed ($aiErr) — fell back to single-sub auto-reuse."
             }
         }
         return SyncResult(count, primaryGroup, mode, summary, ts)
@@ -254,7 +267,8 @@ class ConfigBuilder(private val context: Context) {
             "port", "socks-port", "redir-port", "tproxy-port", "mixed-port",
             "allow-lan", "bind-address", "mode", "log-level", "ipv6",
             "external-controller", "secret", "unified-delay", "tcp-concurrent",
-            "keep-alive-interval", "find-process-mode", "dns", "tun", "profile"
+            "keep-alive-interval", "find-process-mode", "dns", "tun", "profile",
+            "geodata-mode", "geo-auto-update", "geox-url"
         )
 
         val lines = yaml.replace("\r\n", "\n").split('\n')
@@ -325,6 +339,8 @@ class ConfigBuilder(private val context: Context) {
         var injectedAiProxies = false
         var injectedAiGroup = false
         var activeListSection = ""
+        var rawListDelta = 0
+        var detectedSectionIndent = false
 
         for (rawLine in lines) {
             val trimEnd = rawLine.trimEnd()
@@ -333,21 +349,49 @@ class ConfigBuilder(private val context: Context) {
                 if (cIdx > 0) {
                     val topKey = trimEnd.substring(0, cIdx).trim()
                     skippingSection = managedTopKeys.contains(topKey.lowercase())
-                    activeListSection = when (topKey.lowercase()) {
-                        "proxies", "proxy-groups", "rules" -> topKey.lowercase()
-                        else -> ""
+                    if (topKey.equals("proxies", true) || topKey.equals("proxy-groups", true) || topKey.equals("rules", true)) {
+                        activeListSection = topKey.lowercase()
+                        detectedSectionIndent = false
+                        rawListDelta = 0
+                    } else {
+                        activeListSection = ""
                     }
                 }
             }
             if (skippingSection) continue
 
+            var outLine = trimEnd
             val t = trimEnd.trim()
+
+            // Normalize indentation of proxies / proxy-groups / rules to 2 spaces so injected 2-space entries ALWAYS parse cleanly
+            if (activeListSection.isNotEmpty() &&
+                !t.equals("proxies:", true) &&
+                !t.equals("proxy-groups:", true) &&
+                !t.equals("rules:", true) &&
+                t.isNotEmpty() && !t.startsWith("#")
+            ) {
+                var leadSpaces = 0
+                while (leadSpaces < outLine.length && outLine[leadSpaces] == ' ') leadSpaces++
+                if (!detectedSectionIndent && t.startsWith("-")) {
+                    rawListDelta = 2 - leadSpaces
+                    detectedSectionIndent = true
+                }
+                if (detectedSectionIndent && rawListDelta != 0) {
+                    outLine = if (rawListDelta < 0) {
+                        val removeCount = minOf(-rawListDelta, leadSpaces)
+                        outLine.substring(removeCount)
+                    } else {
+                        " ".repeat(rawListDelta) + outLine
+                    }
+                }
+            }
+
             if (activeListSection == "proxy-groups" && t.startsWith("- ") && !t.startsWith("- name:", true) && !t.startsWith("- {")) {
                 val itemName = unquoteYaml(t.substring(2).trim())
                 if (NodeScorer.isInfoNode(itemName)) continue
             }
 
-            keptBody.appendLine(trimEnd)
+            keptBody.appendLine(outLine)
 
             if (!injectedAiProxies && t.equals("proxies:", true) && aiProxyBlocks.isNotEmpty()) {
                 aiProxyBlocks.forEach { keptBody.appendLine(it) }
@@ -489,8 +533,6 @@ class ConfigBuilder(private val context: Context) {
         val sourceNodes = if (hasDedicated) {
             dedicatedAiNodes
         } else {
-            // Single-Subscription Auto-Reuse Dual-Channel:
-            // Reuse valid nodes directly with NO dialer-proxy -> zero self-loop!
             fallbackMainNodes.filter { it.isNotBlank() && !NodeScorer.isInfoNode(it) }.distinct()
         }
         if (sourceNodes.isEmpty()) return
@@ -518,7 +560,6 @@ class ConfigBuilder(private val context: Context) {
             sb.appendLine("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT")
         }
 
-        // User custom rules always take highest priority
         for (r in settings.customRules) {
             val rule = r.trim()
             if (rule.isEmpty() || rule.startsWith("#")) continue
@@ -526,7 +567,6 @@ class ConfigBuilder(private val context: Context) {
             sb.appendLine("  - $resolved")
         }
 
-        // Module: Privacy & Telemetry Block
         if (settings.modulePrivacyBlock) {
             val blockDomains = listOf(
                 "adservice.google.com", "doubleclick.net", "googlesyndication.com",
@@ -535,7 +575,6 @@ class ConfigBuilder(private val context: Context) {
             blockDomains.forEach { sb.appendLine("  - DOMAIN-SUFFIX,$it,REJECT") }
         }
 
-        // Module: Video & Heavy Downloads -> Download Channel (placed BEFORE AI rules)
         if (settings.moduleVideoDownload) {
             val videoDomains = listOf(
                 "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com",
@@ -550,7 +589,6 @@ class ConfigBuilder(private val context: Context) {
             videoDomains.forEach { sb.appendLine("  - DOMAIN-SUFFIX,$it,$primaryGroup") }
         }
 
-        // Module: AI Platforms -> AI Proxy Channel (CareyAI)
         if (settings.moduleAi) {
             val aiDomains = listOf(
                 "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
@@ -567,7 +605,6 @@ class ConfigBuilder(private val context: Context) {
             aiDomains.forEach { sb.appendLine("  - DOMAIN-SUFFIX,$it,$aiGroup") }
         }
 
-        // Module: China Direct
         if (settings.moduleCnDirect) {
             val cnDomains = listOf(
                 "cn", "baidu.com", "bdstatic.com", "qq.com", "weixin.qq.com", "wechat.com",
@@ -586,10 +623,12 @@ class ConfigBuilder(private val context: Context) {
             mixed-port: 7890
             allow-lan: false
             mode: $mode
-            log-level: warning
+            log-level: info
             ipv6: false
             unified-delay: true
             tcp-concurrent: true
+            geodata-mode: false
+            geo-auto-update: false
             external-controller: 127.0.0.1:9090
             profile:
               store-selected: true
@@ -599,11 +638,11 @@ class ConfigBuilder(private val context: Context) {
               ipv6: false
               enhanced-mode: redir-host
               nameserver:
-                - https://dns.alidns.com/dns-query
                 - 223.5.5.5
+                - 119.29.29.29
               fallback:
-                - https://dns.google/dns-query
-                - https://cloudflare-dns.com/dns-query
+                - 8.8.8.8
+                - 1.1.1.1
         """.trimIndent() + "\n"
     }
 

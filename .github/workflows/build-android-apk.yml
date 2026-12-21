@@ -63,6 +63,27 @@ jobs:
           chmod +x android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
           ls -lh android/app/src/main/jniLibs/arm64-v8a/libmihomo.so
 
+      - name: Download offline GeoIP databases for zero-wait Mihomo boot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p android/app/src/main/assets/mihomo
+          METADB_URL=$(gh api repos/MetaCubeX/meta-rules-dat/releases/tags/latest --jq '
+            [.assets[] | select(.name == "geoip.metadb")] | first | .browser_download_url
+          ')
+          MMDB_URL=$(gh api repos/MetaCubeX/meta-rules-dat/releases/tags/latest --jq '
+            [.assets[] | select(.name == "country.mmdb")] | first | .browser_download_url
+          ')
+          if [ -n "$METADB_URL" ] && [ "$METADB_URL" != "null" ]; then
+            echo "Downloading geoip.metadb: $METADB_URL"
+            curl -fL "$METADB_URL" -o android/app/src/main/assets/mihomo/geoip.metadb
+          fi
+          if [ -n "$MMDB_URL" ] && [ "$MMDB_URL" != "null" ]; then
+            echo "Downloading Country.mmdb: $MMDB_URL"
+            curl -fL "$MMDB_URL" -o android/app/src/main/assets/mihomo/Country.mmdb
+          fi
+          ls -lh android/app/src/main/assets/mihomo/
+
       - name: Download hev-socks5-tunnel Android AAR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

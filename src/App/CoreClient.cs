@@ -229,15 +229,30 @@ namespace CareyClash.App
                     }
                 }
 
-                foreach (string nm in allNames)
+                bool singleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
+                if (singleSubReuse)
                 {
-                    if (aiNameSet.Contains(nm))
-                    {
-                        aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                    }
-                    else
+                    foreach (string nm in allNames)
                     {
                         airportNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
+                        if (aiNameSet.Count == 0 || aiNameSet.Contains(nm))
+                        {
+                            aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (string nm in allNames)
+                    {
+                        if (aiNameSet.Contains(nm))
+                        {
+                            aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
+                        }
+                        else
+                        {
+                            airportNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
+                        }
                     }
                 }
                 if (aiNodes.Count == 0 && aiNameSet.Count > 0)

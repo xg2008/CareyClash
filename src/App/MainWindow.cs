@@ -320,24 +320,180 @@ namespace CareyClash.App
             return rb;
         }
 
-        // state: 0 = disconnected (black-gray film negative + white C), 1 = connecting (rising 7-color rainbow liquid + splash + white C), 2 = connected (full 7-color rainbow logo + white C)
+        private static Bitmap _cachedLogoColor;
+        private static Bitmap _cachedLogoGray;
+
+        private static void EnsureLogoBitmapsLoaded()
+        {
+            if (_cachedLogoColor != null) return;
+            try
+            {
+                Bitmap raw = null;
+                var asm = System.Reflection.Assembly.GetExecutingAssembly();
+                using (var s = asm.GetManifestResourceStream("careyclash_logo.png"))
+                {
+                    if (s != null)
+                    {
+                        using (var img = System.Drawing.Image.FromStream(s))
+                        {
+                            raw = new Bitmap(img);
+                        }
+                    }
+                }
+                if (raw == null)
+                {
+                    string diskPath = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "assets", "careyclash_logo.png");
+                    if (System.IO.File.Exists(diskPath))
+                    {
+                        using (var img = System.Drawing.Image.FromFile(diskPath))
+                        {
+                            raw = new Bitmap(img);
+                        }
+                    }
+                }
+                if (raw == null) return;
+
+                _cachedLogoColor = raw;
+                var gray = new Bitmap(raw.Width, raw.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                using (var gg = Graphics.FromImage(gray))
+                {
+                    var cm = new System.Drawing.Imaging.ColorMatrix(new float[][]
+                    {
+                        new float[] { 0.28f, 0.28f, 0.28f, 0f, 0f },
+                        new float[] { 0.56f, 0.56f, 0.56f, 0f, 0f },
+                        new float[] { 0.14f, 0.14f, 0.14f, 0f, 0f },
+                        new float[] { 0f,    0f,    0f,    0.88f, 0f },
+                        new float[] { -0.06f, -0.05f, -0.03f, 0f, 1f }
+                    });
+                    using (var ia = new System.Drawing.Imaging.ImageAttributes())
+                    {
+                        ia.SetColorMatrix(cm);
+                        gg.DrawImage(raw, new System.Drawing.Rectangle(0, 0, raw.Width, raw.Height), 0, 0, raw.Width, raw.Height, GraphicsUnit.Pixel, ia);
+                    }
+                }
+                _cachedLogoGray = gray;
+            }
+            catch { }
+        }
+
+        // state: 0 = disconnected (frosted silver-gray glass logo), 1 = connecting (rising liquid wave revealing vibrant rainbow C + dual-channel cyan-violet glow & splash droplets), 2 = connected (full-color frosted glass rainbow C logo)
         private static System.Drawing.Icon CreateCalligraphyCTrayIcon(int state, int frame)
         {
             const int sz = 32;
+            EnsureLogoBitmapsLoaded();
+
             var bmp = new Bitmap(sz, sz, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
             using (var g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
                 g.Clear(System.Drawing.Color.Transparent);
 
-                float pad = sz * 0.05f;
+                float pad = sz * 0.03f;
                 float w = sz - pad * 2f;
-                float r = w * 0.24f;
+                float r = w * 0.23f;
                 float d = r * 2f;
                 var tileRect = new RectangleF(pad, pad, w, w);
 
+                if (_cachedLogoColor != null && _cachedLogoGray != null)
+                {
+                    if (state == 2)
+                    {
+                        // Connected: full-color frosted glass 7-color brushstroke C (1:1 identical to careyclash.ico)
+                        g.DrawImage(_cachedLogoColor, 0, 0, sz, sz);
+                    }
+                    else if (state == 0)
+                    {
+                        // Disconnected: frosted silver-gray glass logo
+                        g.DrawImage(_cachedLogoGray, 0, 0, sz, sz);
+                    }
+                    else
+                    {
+                        // Connecting: frosted silver-gray base + rising dual-channel water wave revealing full-color rainbow C
+                        g.DrawImage(_cachedLogoGray, 0, 0, sz, sz);
+
+                        using (var tilePath = new GraphicsPath())
+                        {
+                            tilePath.AddArc(pad, pad, d, d, 180f, 90f);
+                            tilePath.AddArc(pad + w - d, pad, d, d, 270f, 90f);
+                            tilePath.AddArc(pad + w - d, pad + w - d, d, d, 0f, 90f);
+                            tilePath.AddArc(pad, pad + w - d, d, d, 90f, 90f);
+                            tilePath.CloseFigure();
+
+                            var clipState = g.Save();
+                            g.SetClip(tilePath);
+
+                            float fillRatio = 0.14f + 0.80f * (frame / 11f);
+                            float waterY = pad + w * (1f - fillRatio);
+                            double phase = frame * 0.85;
+
+                            var wavePts = new List<PointF>();
+                            for (int xi = 0; xi <= sz; xi += 2)
+                            {
+                                float wy = waterY + (float)(Math.Sin(xi * 0.40 + phase) * 1.9 + Math.Cos(xi * 0.24 - phase * 0.7) * 0.7);
+                                wavePts.Add(new PointF(xi, wy));
+                            }
+
+                            using (var waterPath = new GraphicsPath())
+                            {
+                                waterPath.AddLines(wavePts.ToArray());
+                                waterPath.AddLine(sz, sz, 0, sz);
+                                waterPath.CloseFigure();
+
+                                var waveClip = g.Save();
+                                g.SetClip(waterPath, CombineMode.Intersect);
+                                // Reveal vibrant full-color frosted glass rainbow C below the rising water surface
+                                g.DrawImage(_cachedLogoColor, 0, 0, sz, sz);
+                                // Subtle purple-to-cyan dual-channel liquid sheen matching the logo's glass ribbon
+                                using (var sheenBrush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                                    tileRect,
+                                    System.Drawing.Color.FromArgb(46, 134, 108, 255),
+                                    System.Drawing.Color.FromArgb(46, 56, 206, 232),
+                                    0f))
+                                {
+                                    g.FillRectangle(sheenBrush, tileRect);
+                                }
+                                g.Restore(waveClip);
+                            }
+
+                            // Crisp luminous cyan-white foam crest along the rising wave
+                            using (var glowPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(145, 72, 202, 245), 2.2f))
+                            {
+                                g.DrawLines(glowPen, wavePts.ToArray());
+                            }
+                            using (var foamPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(225, 255, 255, 255), 1.0f))
+                            {
+                                g.DrawLines(foamPen, wavePts.ToArray());
+                            }
+
+                            // Sparkling cyan-white water droplets leaping above the rising wave
+                            using (var dropHalo = new SolidBrush(System.Drawing.Color.FromArgb(145, 72, 202, 245)))
+                            using (var dropCore = new SolidBrush(System.Drawing.Color.FromArgb(235, 255, 255, 255)))
+                            {
+                                float d1x = 7f + ((frame * 3) % 16);
+                                float d1y = waterY - 2.8f - (float)Math.Abs(Math.Sin(phase * 1.4)) * 2.8f;
+                                float d2x = 22f - ((frame * 2) % 14);
+                                float d2y = waterY - 2.2f - (float)Math.Abs(Math.Cos(phase * 1.2)) * 2.5f;
+                                float d3x = 14f + (float)Math.Sin(phase) * 4.8f;
+                                float d3y = waterY - 3.8f - (float)Math.Abs(Math.Sin(phase * 0.9)) * 2.1f;
+
+                                g.FillEllipse(dropHalo, d1x - 0.5f, d1y - 0.5f, 3.0f, 3.0f);
+                                g.FillEllipse(dropCore, d1x, d1y, 2.0f, 2.0f);
+                                g.FillEllipse(dropHalo, d2x - 0.4f, d2y - 0.4f, 2.5f, 2.5f);
+                                g.FillEllipse(dropCore, d2x, d2y, 1.7f, 1.7f);
+                                g.FillEllipse(dropCore, d3x, d3y, 1.5f, 1.5f);
+                            }
+
+                            g.Restore(clipState);
+                        }
+                    }
+
+                    return System.Drawing.Icon.FromHandle(bmp.GetHicon());
+                }
+
+                // Fallback procedural icon if careyclash_logo.png is unavailable
                 using (var tilePath = new GraphicsPath())
                 {
                     tilePath.AddArc(pad, pad, d, d, 180f, 90f);
@@ -348,15 +504,10 @@ namespace CareyClash.App
 
                     if (state == 2)
                     {
-                        // Connected: full 7-color rainbow background (1:1 identical to careyclash.ico)
-                        using (var rb = CreateRainbowTileBrush(tileRect))
-                        {
-                            g.FillPath(rb, tilePath);
-                        }
+                        using (var rb = CreateRainbowTileBrush(tileRect)) { g.FillPath(rb, tilePath); }
                     }
                     else
                     {
-                        // Disconnected or Connecting base: black-gray film-negative squircle
                         using (var negBrush = new System.Drawing.Drawing2D.LinearGradientBrush(
                             tileRect,
                             System.Drawing.Color.FromArgb(245, 52, 56, 66),
@@ -365,93 +516,6 @@ namespace CareyClash.App
                         {
                             g.FillPath(negBrush, tilePath);
                         }
-
-                        if (state == 1)
-                        {
-                            // Connecting: 7-color rainbow liquid rising upward with wave crest + splash droplets
-                            var clipState = g.Save();
-                            g.SetClip(tilePath);
-                            float fillRatio = 0.16f + 0.76f * (frame / 11f);
-                            float waterY = pad + w * (1f - fillRatio);
-                            double phase = frame * 0.85;
-
-                            var wavePts = new List<PointF>();
-                            for (int xi = 0; xi <= sz; xi += 2)
-                            {
-                                float wy = waterY + (float)(Math.Sin(xi * 0.42 + phase) * 2.0);
-                                wavePts.Add(new PointF(xi, wy));
-                            }
-                            using (var waterPath = new GraphicsPath())
-                            {
-                                waterPath.AddLines(wavePts.ToArray());
-                                waterPath.AddLine(sz, sz, 0, sz);
-                                waterPath.CloseFigure();
-                                using (var rb = CreateRainbowTileBrush(tileRect))
-                                {
-                                    g.FillPath(rb, waterPath);
-                                }
-                            }
-
-                            // Glossy foam highlight on wave surface
-                            using (var foamPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(165, 255, 255, 255), 1.1f))
-                            {
-                                g.DrawLines(foamPen, wavePts.ToArray());
-                            }
-
-                            // Water splash droplets leaping above the rising rainbow wave
-                            using (var dropBrush = new SolidBrush(System.Drawing.Color.FromArgb(215, 255, 255, 255)))
-                            {
-                                float d1x = 7f + ((frame * 3) % 16);
-                                float d1y = waterY - 2.8f - (float)Math.Abs(Math.Sin(phase * 1.4)) * 3.0f;
-                                float d2x = 22f - ((frame * 2) % 14);
-                                float d2y = waterY - 2.2f - (float)Math.Abs(Math.Cos(phase * 1.2)) * 2.6f;
-                                float d3x = 14f + (float)Math.Sin(phase) * 5.0f;
-                                float d3y = waterY - 4.0f - (float)Math.Abs(Math.Sin(phase * 0.9)) * 2.2f;
-                                g.FillEllipse(dropBrush, d1x, d1y, 2.2f, 2.2f);
-                                g.FillEllipse(dropBrush, d2x, d2y, 1.8f, 1.8f);
-                                g.FillEllipse(dropBrush, d3x, d3y, 1.6f, 1.6f);
-                            }
-                            g.Restore(clipState);
-                        }
-                    }
-
-                    using (var rimPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(state == 0 ? 75 : 140, 255, 255, 255), 1.0f))
-                    {
-                        g.DrawPath(rimPen, tilePath);
-                    }
-                }
-
-                using (var cPath = new GraphicsPath())
-                {
-                    var ff = ResolveBrushFontFamily();
-                    cPath.AddString("C", ff, (int)System.Drawing.FontStyle.Bold, sz * 0.85f, new PointF(0, 0), StringFormat.GenericTypographic);
-                    var b = cPath.GetBounds();
-                    if (b.Width > 0 && b.Height > 0)
-                    {
-                        float target = sz * 0.72f;
-                        float scale = Math.Min(target / b.Width, target / b.Height);
-                        using (var m = new System.Drawing.Drawing2D.Matrix())
-                        {
-                            m.Translate(-b.X - b.Width / 2f, -b.Y - b.Height / 2f);
-                            m.Scale(scale, scale, MatrixOrder.Append);
-                            m.Translate(sz * 0.50f, sz * 0.50f, MatrixOrder.Append);
-                            cPath.Transform(m);
-                        }
-                    }
-
-                    // Soft dark shadow under pure white calligraphy C
-                    var shState = g.Save();
-                    g.TranslateTransform(sz * 0.018f, sz * 0.028f);
-                    using (var sh = new SolidBrush(System.Drawing.Color.FromArgb(80, 15, 23, 42)))
-                    {
-                        g.FillPath(sh, cPath);
-                    }
-                    g.Restore(shState);
-
-                    // Pure white calligraphy C across all states
-                    using (var wb = new SolidBrush(System.Drawing.Color.White))
-                    {
-                        g.FillPath(wb, cPath);
                     }
                 }
             }
@@ -1114,208 +1178,7 @@ namespace CareyClash.App
 
             stack.Children.Add(new TextBlock { Text = "设置", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), Margin = new Thickness(2, 0, 0, 10) });
 
-            // Group 1: Independent Routing Modules (Shadowrocket #5 - survives subscription updates)
-            stack.Children.Add(CreateGroupHeader("独立分流模块（更新订阅不覆盖）"));
-            var modCard = CreateIosGroupCard();
-            stack.Children.Add(modCard);
-            var modStack = new StackPanel();
-            modCard.Child = modStack;
-
-            modStack.Children.Add(CreateBaseSettingRow("🔗", WpfColor.FromRgb(99, 102, 241), "AI 链式代理（下载通道中转 → AI 通道落地）", CreateIosToggle(_settings.EnableAiChainRelay, delegate(bool v)
-            {
-                _settings.EnableAiChainRelay = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            }), true));
-
-            modStack.Children.Add(CreateBaseSettingRow("🤖", WpfColor.FromRgb(16, 185, 129), "AI 工具走 AI 代理通道", CreateIosToggle(_settings.ModuleAiGoogle, delegate(bool v)
-            {
-                _settings.ModuleAiGoogle = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            }), true));
-
-            modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "视频与大流量下载走下载代理通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
-            {
-                _settings.ModuleVideoAirport = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            }), true));
-
-            modStack.Children.Add(CreateBaseSettingRow("🇨🇳", WpfColor.FromRgb(0, 122, 255), "中国网站高速直连（不扣流量）", CreateIosToggle(_settings.ModuleCnDirect, delegate(bool v)
-            {
-                _settings.ModuleCnDirect = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            }), true));
-
-            modStack.Children.Add(CreateBaseSettingRow("🛡", WpfColor.FromRgb(244, 63, 94), "广告与系统遥测拦截模块", CreateIosToggle(_settings.ModulePrivacyBlock, delegate(bool v)
-            {
-                _settings.ModulePrivacyBlock = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            }), false));
-
-            // Group 3: Wi-Fi On-Demand Profile (Shadowrocket #2)
-            stack.Children.Add(CreateGroupHeader("Wi-Fi 按需情景模式（信任网络自动直连）"));
-            var wifiCard = CreateIosGroupCard();
-            stack.Children.Add(wifiCard);
-            var wifiStack = new StackPanel();
-            wifiCard.Child = wifiStack;
-
-            wifiStack.Children.Add(CreateBaseSettingRow("📶", WpfColor.FromRgb(56, 189, 248), "信任 Wi-Fi 自动直连（离网恢复）", CreateIosToggle(_settings.OnDemandWifiDirect, delegate(bool v)
-            {
-                _settings.OnDemandWifiDirect = v; SettingsStore.Save(_settings);
-            }), true));
-
-            var wifiInner = new StackPanel { Margin = new Thickness(14, 10, 14, 12) };
-            wifiStack.Children.Add(wifiInner);
-
-            var wifiHdr = new Grid { Margin = new Thickness(0, 0, 0, 6) };
-            _txtCurrentWifiLabel = new TextBlock { Text = "当前 Wi-Fi：检测中...", FontSize = 11, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
-            wifiHdr.Children.Add(_txtCurrentWifiLabel);
-            var btnTrustCur = CreatePillActionButton("信任当前 Wi-Fi", false, delegate { OnTrustCurrentWifiClicked(); }, new Thickness(0));
-            btnTrustCur.Background = new SolidColorBrush(ColBg);
-            btnTrustCur.HorizontalAlignment = HorizontalAlignment.Right;
-            wifiHdr.Children.Add(btnTrustCur);
-            wifiInner.Children.Add(wifiHdr);
-
-            var wifiInputRow = new Grid();
-            wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            wifiInner.Children.Add(wifiInputRow);
-
-            _txtTrustedWifi = new TextBox
-            {
-                Text = _settings.TrustedWifiSsids,
-                Height = 30,
-                FontSize = 11.5,
-                Padding = new Thickness(8, 4, 8, 4),
-                Background = new SolidColorBrush(ColBg),
-                Foreground = new SolidColorBrush(ColTextPrimary),
-                BorderBrush = new SolidColorBrush(ColDivider),
-                BorderThickness = new Thickness(1),
-                ToolTip = "多个 Wi-Fi 名称用英文逗号分隔，例如：HomeWiFi,Office5G"
-            };
-            Grid.SetColumn(_txtTrustedWifi, 0);
-            wifiInputRow.Children.Add(_txtTrustedWifi);
-
-            var btnSaveWifi = CreatePillActionButton("保存", true, delegate
-            {
-                _settings.TrustedWifiSsids = _txtTrustedWifi.Text.Trim();
-                SettingsStore.Save(_settings);
-                ShowModalInfo("已保存信任 Wi-Fi 列表。");
-            }, new Thickness(0));
-            Grid.SetColumn(btnSaveWifi, 2);
-            wifiInputRow.Children.Add(btnSaveWifi);
-
-            // Group 4: Core & Anti-Leak Protection
-            stack.Children.Add(CreateGroupHeader("稳连与防 IP 泄露引擎"));
-            var coreCard = CreateIosGroupCard();
-            stack.Children.Add(coreCard);
-            var coreStack = new StackPanel();
-            coreCard.Child = coreStack;
-
-            _txtServiceBadge = new TextBlock { Text = "未安装 ›", FontSize = 12, Foreground = new SolidColorBrush(ColAmber), VerticalAlignment = VerticalAlignment.Center };
-            coreStack.Children.Add(CreateActionRow("🛡", WpfColor.FromRgb(0, 122, 255), "Windows 后台守护服务（开机优先拉起）", _txtServiceBadge, delegate
-            {
-                RunPowerShellScript("install_service.ps1", "-Action install", "系统服务已安装并设为开机自启！");
-            }, true));
-
-            _tglTun = CreateIosToggle(_settings.TunEnabled, delegate(bool v)
-            {
-                _settings.TunEnabled = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("🌐", WpfColor.FromRgb(52, 199, 89), "自动开启 TUN 虚拟网卡", _tglTun, true));
-
-            _tglStrictRoute = CreateIosToggle(_settings.StrictRoute, delegate(bool v)
-            {
-                _settings.StrictRoute = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("🔒", WpfColor.FromRgb(88, 86, 214), "严格防泄露路由（阻断绕过本地IP）", _tglStrictRoute, true));
-
-            _tglDisableSysProxy = CreateIosToggle(_settings.DisableSystemProxy, delegate(bool v)
-            {
-                _settings.DisableSystemProxy = v; SettingsStore.Save(_settings);
-                if (v) _client.DisableWindowsSystemProxy();
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("🚫", WpfColor.FromRgb(100, 116, 139), "自动关闭系统代理（防与TUN冲突）", _tglDisableSysProxy, true));
-
-            _tglAutoHeal = CreateIosToggle(_settings.AutoHealEnabled, delegate(bool v)
-            {
-                _settings.AutoHealEnabled = v; SettingsStore.Save(_settings);
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("⚡", WpfColor.FromRgb(255, 149, 0), "休眠自愈（波动弹窗问询·不擅自切换）", _tglAutoHeal, true));
-
-            _tglBlockQuic = CreateIosToggle(_settings.BlockQuic, delegate(bool v)
-            {
-                _settings.BlockQuic = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("🚀", WpfColor.FromRgb(255, 45, 85), "屏蔽 QUIC (防机场 UDP 断流)", _tglBlockQuic, true));
-
-            _tglAllowLan = CreateIosToggle(_settings.AllowLan, delegate(bool v)
-            {
-                _settings.AllowLan = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
-            });
-            coreStack.Children.Add(CreateBaseSettingRow("📡", WpfColor.FromRgb(142, 142, 147), "局域网共享代理（默认关更安全）", _tglAllowLan, false));
-
-            // Group 5: Real-Time Domain One-Click Rules (Shadowrocket #4) + Weekly Habit Suggestions
-            stack.Children.Add(CreateGroupHeader("最近域名一键设规则 · 指令 & 每周建议"));
-            var ruleCard = CreateIosGroupCard();
-            stack.Children.Add(ruleCard);
-            var ruleStack = new StackPanel { Margin = new Thickness(14, 12, 14, 12) };
-            ruleCard.Child = ruleStack;
-
-            var cmdRow = new Grid();
-            cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            ruleStack.Children.Add(cmdRow);
-
-            _txtRuleCmd = new TextBox
-            {
-                Text = "",
-                Height = 32,
-                FontSize = 12,
-                Padding = new Thickness(8, 5, 8, 5),
-                Background = new SolidColorBrush(ColBg),
-                Foreground = new SolidColorBrush(ColTextPrimary),
-                BorderBrush = new SolidColorBrush(ColDivider),
-                BorderThickness = new Thickness(1),
-                ToolTip = "示例：直连 baidu.com / AI落地 cursor.sh / 机场 youtube.com"
-            };
-            Grid.SetColumn(_txtRuleCmd, 0);
-            cmdRow.Children.Add(_txtRuleCmd);
-
-            var btnApplyCmd = CreatePillActionButton("执行更新", true, delegate { OnExecuteRuleCommand(); }, new Thickness(0));
-            Grid.SetColumn(btnApplyCmd, 2);
-            cmdRow.Children.Add(btnApplyCmd);
-
-            ruleStack.Children.Add(new TextBlock
-            {
-                Text = "指令：「直连 域名」「AI落地 域名」「机场 域名」「屏蔽 域名」",
-                FontSize = 10.5,
-                Foreground = new SolidColorBrush(ColTextSub),
-                Margin = new Thickness(0, 6, 0, 8)
-            });
-
-            var btnRecent = CreatePillActionButton("刷新最近访问域名（点选一键分流）", false, delegate { LoadRecentDomains(); }, new Thickness(0, 0, 0, 6));
-            btnRecent.Background = new SolidColorBrush(ColBg);
-            btnRecent.HorizontalAlignment = HorizontalAlignment.Stretch;
-            ruleStack.Children.Add(btnRecent);
-
-            _recentDomainsStack = new StackPanel { Margin = new Thickness(0, 0, 0, 8) };
-            ruleStack.Children.Add(_recentDomainsStack);
-
-            var btnGenSug = CreatePillActionButton("查看 / 生成每周习惯规则建议", false, delegate { LoadRuleSuggestions(); }, new Thickness(0, 0, 0, 6));
-            btnGenSug.Background = new SolidColorBrush(ColBg);
-            btnGenSug.HorizontalAlignment = HorizontalAlignment.Stretch;
-            ruleStack.Children.Add(btnGenSug);
-
-            _suggestionsStack = new StackPanel();
-            ruleStack.Children.Add(_suggestionsStack);
-
-            // Group 6: General, Appearance, Backup, Auto-Update & Disclaimer (v1.01)
+            // Group 1: General, Appearance, Backup, Auto-Update & Disclaimer (v1.01)
             stack.Children.Add(CreateGroupHeader("通用、外观与系统（v" + AppSettings.AppVersion + " " + AppSettings.EditionTag + "）"));
             var genCard = CreateIosGroupCard();
             stack.Children.Add(genCard);
@@ -1376,6 +1239,21 @@ namespace CareyClash.App
                     finally { _modalOpen = false; }
                 }, true));
 
+            _tglAutoStart = CreateIosToggle(_settings.AutoStartEnabled, delegate(bool v)
+            {
+                _settings.AutoStartEnabled = v; SettingsStore.Save(_settings);
+                EnsureAutoStartRegistry(v);
+            });
+            genStack.Children.Add(CreateBaseSettingRow("▶", WpfColor.FromRgb(50, 173, 230), "开机静默自启到托盘", _tglAutoStart, true));
+
+            genStack.Children.Add(CreateActionRow("🔋", WpfColor.FromRgb(16, 185, 129), "一键关闭网卡节能断网",
+                new TextBlock { Text = "优化 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
+                delegate { RunPowerShellScript("optimize_network.ps1", "-Action apply", "已关闭物理网卡节能断网（已自动备份）。"); }, true));
+
+            genStack.Children.Add(CreateActionRow("📁", WpfColor.FromRgb(175, 82, 222), "打开配置与运行日志目录",
+                new TextBlock { Text = "查看 ›", FontSize = 12, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center },
+                delegate { Process.Start("explorer.exe", AppPaths.DataDir); }, true));
+
             genStack.Children.Add(CreateActionRow("💾", WpfColor.FromRgb(16, 185, 129), "备份与恢复",
                 new TextBlock { Text = "导出 / 还原 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
                 delegate
@@ -1413,29 +1291,278 @@ namespace CareyClash.App
                     finally { _modalOpen = false; }
                 }, false));
 
-            // Group 7: Power & Boot Optimization
-            stack.Children.Add(CreateGroupHeader("开机与防杀后台优化"));
-            var sysCard = CreateIosGroupCard();
-            stack.Children.Add(sysCard);
-            var sysStack = new StackPanel();
-            sysCard.Child = sysStack;
+            // Group 2: Independent Routing Modules (Shadowrocket #5 - survives subscription updates)
+            stack.Children.Add(CreateGroupHeader("独立分流模块（更新订阅不覆盖）"));
+            var modCard = CreateIosGroupCard();
+            stack.Children.Add(modCard);
+            var modStack = new StackPanel();
+            modCard.Child = modStack;
 
-            _tglAutoStart = CreateIosToggle(_settings.AutoStartEnabled, delegate(bool v)
+            modStack.Children.Add(CreateBaseSettingRow("🔗", WpfColor.FromRgb(99, 102, 241), "AI 链式代理（下载通道中转 → AI 通道落地）", CreateIosToggle(_settings.EnableAiChainRelay, delegate(bool v)
             {
-                _settings.AutoStartEnabled = v; SettingsStore.Save(_settings);
-                EnsureAutoStartRegistry(v);
+                _settings.EnableAiChainRelay = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            }), true));
+
+            modStack.Children.Add(CreateBaseSettingRow("🤖", WpfColor.FromRgb(16, 185, 129), "AI 工具走 AI 代理通道", CreateIosToggle(_settings.ModuleAiGoogle, delegate(bool v)
+            {
+                _settings.ModuleAiGoogle = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            }), true));
+
+            modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "视频与大流量下载走下载代理通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
+            {
+                _settings.ModuleVideoAirport = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            }), true));
+
+            modStack.Children.Add(CreateBaseSettingRow("🇨🇳", WpfColor.FromRgb(0, 122, 255), "中国网站高速直连（不扣流量）", CreateIosToggle(_settings.ModuleCnDirect, delegate(bool v)
+            {
+                _settings.ModuleCnDirect = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            }), true));
+
+            modStack.Children.Add(CreateBaseSettingRow("🛡", WpfColor.FromRgb(244, 63, 94), "广告与系统遥测拦截模块", CreateIosToggle(_settings.ModulePrivacyBlock, delegate(bool v)
+            {
+                _settings.ModulePrivacyBlock = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            }), false));
+
+            // Group 4: Core & Anti-Leak Protection
+            stack.Children.Add(CreateGroupHeader("稳连与防 IP 泄露引擎"));
+            var coreCard = CreateIosGroupCard();
+            stack.Children.Add(coreCard);
+            var coreStack = new StackPanel();
+            coreCard.Child = coreStack;
+
+            _txtServiceBadge = new TextBlock { Text = "未安装 ›", FontSize = 12, Foreground = new SolidColorBrush(ColAmber), VerticalAlignment = VerticalAlignment.Center };
+            coreStack.Children.Add(CreateActionRow("🛡", WpfColor.FromRgb(0, 122, 255), "Windows 后台守护服务（开机优先拉起）", _txtServiceBadge, delegate
+            {
+                RunPowerShellScript("install_service.ps1", "-Action install", "系统服务已安装并设为开机自启！");
+            }, true));
+
+            _tglTun = CreateIosToggle(_settings.TunEnabled, delegate(bool v)
+            {
+                _settings.TunEnabled = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
             });
-            sysStack.Children.Add(CreateBaseSettingRow("▶", WpfColor.FromRgb(50, 173, 230), "开机静默自启到托盘", _tglAutoStart, true));
+            coreStack.Children.Add(CreateBaseSettingRow("🌐", WpfColor.FromRgb(52, 199, 89), "自动开启 TUN 虚拟网卡", _tglTun, true));
 
-            sysStack.Children.Add(CreateActionRow("🔋", WpfColor.FromRgb(16, 185, 129), "一键关闭网卡节能断网",
-                new TextBlock { Text = "优化 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
-                delegate { RunPowerShellScript("optimize_network.ps1", "-Action apply", "已关闭物理网卡节能断网（已自动备份）。"); }, true));
+            _tglStrictRoute = CreateIosToggle(_settings.StrictRoute, delegate(bool v)
+            {
+                _settings.StrictRoute = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("🔒", WpfColor.FromRgb(88, 86, 214), "严格防泄露路由（阻断绕过本地IP）", _tglStrictRoute, true));
 
-            sysStack.Children.Add(CreateActionRow("📁", WpfColor.FromRgb(175, 82, 222), "打开配置与运行日志目录",
-                new TextBlock { Text = "查看 ›", FontSize = 12, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center },
-                delegate { Process.Start("explorer.exe", AppPaths.DataDir); }, false));
+            _tglDisableSysProxy = CreateIosToggle(_settings.DisableSystemProxy, delegate(bool v)
+            {
+                _settings.DisableSystemProxy = v; SettingsStore.Save(_settings);
+                if (v) _client.DisableWindowsSystemProxy();
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("🚫", WpfColor.FromRgb(100, 116, 139), "自动关闭系统代理（防与TUN冲突）", _tglDisableSysProxy, true));
+
+            _tglAutoHeal = CreateIosToggle(_settings.AutoHealEnabled, delegate(bool v)
+            {
+                _settings.AutoHealEnabled = v; SettingsStore.Save(_settings);
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("⚡", WpfColor.FromRgb(255, 149, 0), "休眠自愈（波动弹窗问询·不擅自切换）", _tglAutoHeal, true));
+
+            _tglBlockQuic = CreateIosToggle(_settings.BlockQuic, delegate(bool v)
+            {
+                _settings.BlockQuic = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("🚀", WpfColor.FromRgb(255, 45, 85), "屏蔽 QUIC (防机场 UDP 断流)", _tglBlockQuic, true));
+
+            _tglAllowLan = CreateIosToggle(_settings.AllowLan, delegate(bool v)
+            {
+                _settings.AllowLan = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("📡", WpfColor.FromRgb(142, 142, 147), "局域网共享代理（默认关更安全）", _tglAllowLan, true));
+
+            var wifiBadge = new TextBlock
+            {
+                Text = _settings.OnDemandWifiDirect ? "已开启 ›" : "未开启 ›",
+                FontSize = 12,
+                Foreground = new SolidColorBrush(_settings.OnDemandWifiDirect ? WpfColor.FromRgb(52, 199, 89) : ColTextSub),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            coreStack.Children.Add(CreateActionRow("📶", WpfColor.FromRgb(56, 189, 248), "Wi-Fi 按需情景模式（信任网络自动直连）", wifiBadge, delegate
+            {
+                OpenWifiOnDemandSheet(wifiBadge);
+            }, true));
+
+            coreStack.Children.Add(CreateActionRow("🧩", WpfColor.FromRgb(99, 102, 241), "最近域名一键设规则 · 指令 & 每周建议",
+                new TextBlock { Text = "打开 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
+                delegate { OpenQuickRulesSheet(); }, false));
 
             return sv;
+        }
+
+        private void OpenWifiOnDemandSheet(TextBlock badgeToUpdate)
+        {
+            _modalOpen = true;
+            try
+            {
+                StackPanel body;
+                var win = ModalTheme.CreateSheetWindow("Wi-Fi 按需情景模式", 390, 290, _isDark, out body);
+                var wifiCard = CreateIosGroupCard();
+                var wifiStack = new StackPanel();
+                wifiCard.Child = wifiStack;
+
+                wifiStack.Children.Add(CreateBaseSettingRow("📶", WpfColor.FromRgb(56, 189, 248), "信任 Wi-Fi 自动直连（离网恢复）", CreateIosToggle(_settings.OnDemandWifiDirect, delegate(bool v)
+                {
+                    _settings.OnDemandWifiDirect = v;
+                    SettingsStore.Save(_settings);
+                    if (badgeToUpdate != null)
+                    {
+                        badgeToUpdate.Text = v ? "已开启 ›" : "未开启 ›";
+                        badgeToUpdate.Foreground = new SolidColorBrush(v ? WpfColor.FromRgb(52, 199, 89) : ColTextSub);
+                    }
+                }), true));
+
+                var wifiInner = new StackPanel { Margin = new Thickness(14, 12, 14, 14) };
+                wifiStack.Children.Add(wifiInner);
+
+                var wifiHdr = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+                string curWifi = (_status != null && !string.IsNullOrEmpty(_status.ActiveWifiSsid))
+                    ? ("当前 Wi-Fi：" + _status.ActiveWifiSsid)
+                    : "当前 Wi-Fi：未连接（有线网）";
+                _txtCurrentWifiLabel = new TextBlock { Text = curWifi, FontSize = 11.5, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
+                wifiHdr.Children.Add(_txtCurrentWifiLabel);
+                var btnTrustCur = CreatePillActionButton("信任当前 Wi-Fi", false, delegate
+                {
+                    ModalTheme.SuspendAutoClose = true;
+                    try { OnTrustCurrentWifiClicked(); }
+                    finally { ModalTheme.SuspendAutoClose = false; }
+                }, new Thickness(0));
+                btnTrustCur.Background = new SolidColorBrush(ColBg);
+                btnTrustCur.HorizontalAlignment = HorizontalAlignment.Right;
+                wifiHdr.Children.Add(btnTrustCur);
+                wifiInner.Children.Add(wifiHdr);
+
+                var wifiInputRow = new Grid();
+                wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+                wifiInputRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                wifiInner.Children.Add(wifiInputRow);
+
+                _txtTrustedWifi = new TextBox
+                {
+                    Text = _settings.TrustedWifiSsids,
+                    Height = 32,
+                    FontSize = 12,
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Background = new SolidColorBrush(ColBg),
+                    Foreground = new SolidColorBrush(ColTextPrimary),
+                    BorderBrush = new SolidColorBrush(ColDivider),
+                    BorderThickness = new Thickness(1),
+                    ToolTip = "多个 Wi-Fi 名称用英文逗号分隔，例如：HomeWiFi,Office5G"
+                };
+                Grid.SetColumn(_txtTrustedWifi, 0);
+                wifiInputRow.Children.Add(_txtTrustedWifi);
+
+                var btnSaveWifi = CreatePillActionButton("保存", true, delegate
+                {
+                    _settings.TrustedWifiSsids = _txtTrustedWifi.Text.Trim();
+                    SettingsStore.Save(_settings);
+                    ModalTheme.SuspendAutoClose = true;
+                    try { ShowModalInfo("已保存信任 Wi-Fi 列表。"); }
+                    finally { ModalTheme.SuspendAutoClose = false; }
+                }, new Thickness(0));
+                Grid.SetColumn(btnSaveWifi, 2);
+                wifiInputRow.Children.Add(btnSaveWifi);
+
+                body.Children.Add(wifiCard);
+                win.ShowDialog();
+            }
+            finally
+            {
+                _txtCurrentWifiLabel = null;
+                _txtTrustedWifi = null;
+                _modalOpen = false;
+            }
+        }
+
+        private void OpenQuickRulesSheet()
+        {
+            _modalOpen = true;
+            try
+            {
+                StackPanel body;
+                var win = ModalTheme.CreateSheetWindow("最近域名一键设规则 · 指令 & 每周建议", 415, 500, _isDark, out body);
+
+                var ruleCard = CreateIosGroupCard();
+                var ruleStack = new StackPanel { Margin = new Thickness(14, 12, 14, 14) };
+                ruleCard.Child = ruleStack;
+
+                var cmdRow = new Grid();
+                cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+                cmdRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                ruleStack.Children.Add(cmdRow);
+
+                _txtRuleCmd = new TextBox
+                {
+                    Text = "",
+                    Height = 32,
+                    FontSize = 12,
+                    Padding = new Thickness(8, 5, 8, 5),
+                    Background = new SolidColorBrush(ColBg),
+                    Foreground = new SolidColorBrush(ColTextPrimary),
+                    BorderBrush = new SolidColorBrush(ColDivider),
+                    BorderThickness = new Thickness(1),
+                    ToolTip = "示例：直连 baidu.com / AI落地 cursor.sh / 机场 youtube.com"
+                };
+                Grid.SetColumn(_txtRuleCmd, 0);
+                cmdRow.Children.Add(_txtRuleCmd);
+
+                var btnApplyCmd = CreatePillActionButton("执行更新", true, delegate
+                {
+                    ModalTheme.SuspendAutoClose = true;
+                    try { OnExecuteRuleCommand(); }
+                    finally { ModalTheme.SuspendAutoClose = false; }
+                }, new Thickness(0));
+                Grid.SetColumn(btnApplyCmd, 2);
+                cmdRow.Children.Add(btnApplyCmd);
+
+                ruleStack.Children.Add(new TextBlock
+                {
+                    Text = "指令：「直连 域名」「AI落地 域名」「机场 域名」「屏蔽 域名」",
+                    FontSize = 10.5,
+                    Foreground = new SolidColorBrush(ColTextSub),
+                    Margin = new Thickness(0, 6, 0, 10)
+                });
+
+                var btnRecent = CreatePillActionButton("刷新最近访问域名（点选一键分流）", false, delegate { LoadRecentDomains(); }, new Thickness(0, 0, 0, 6));
+                btnRecent.Background = new SolidColorBrush(ColBg);
+                btnRecent.HorizontalAlignment = HorizontalAlignment.Stretch;
+                ruleStack.Children.Add(btnRecent);
+
+                _recentDomainsStack = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+                ruleStack.Children.Add(_recentDomainsStack);
+
+                var btnGenSug = CreatePillActionButton("查看 / 生成每周习惯规则建议", false, delegate { LoadRuleSuggestions(); }, new Thickness(0, 0, 0, 6));
+                btnGenSug.Background = new SolidColorBrush(ColBg);
+                btnGenSug.HorizontalAlignment = HorizontalAlignment.Stretch;
+                ruleStack.Children.Add(btnGenSug);
+
+                _suggestionsStack = new StackPanel();
+                ruleStack.Children.Add(_suggestionsStack);
+
+                body.Children.Add(ruleCard);
+                LoadRecentDomains();
+                win.ShowDialog();
+            }
+            finally
+            {
+                _txtRuleCmd = null;
+                _recentDomainsStack = null;
+                _suggestionsStack = null;
+                _modalOpen = false;
+            }
         }
 
         private static Border CreateThemeChoiceBtn(string label, bool active, Action onClick)
@@ -1912,6 +2039,7 @@ namespace CareyClash.App
 
         private void LoadRuleSuggestions()
         {
+            if (_suggestionsStack == null) return;
             _suggestionsStack.Children.Clear();
             var list = _client.GenerateWeeklyRuleSuggestions(_settings);
             foreach (var sug in list)
@@ -2509,7 +2637,7 @@ namespace CareyClash.App
             try
             {
                 StackPanel body;
-                var dlg = ModalTheme.CreateSheetWindow("双通道订阅（下载代理通道 + AI 代理通道）", 410, 320, _isDark, out body);
+                var dlg = ModalTheme.CreateSheetWindow("双通道订阅（下载代理通道 + AI 代理通道）", 410, 355, _isDark, out body);
 
                 var subCard = new Border
                 {
@@ -2552,8 +2680,16 @@ namespace CareyClash.App
                     BorderThickness = new Thickness(1)
                 };
                 subStack.Children.Add(_txtGoogleSubInput);
+                subStack.Children.Add(new TextBlock
+                {
+                    Text = "只有 1 条订阅？留空第二栏即可自动复用双通道，AI 与下载可分别锁定不同节点，并自动关闭链式代理防自环。",
+                    FontSize = 10.6,
+                    Foreground = new SolidColorBrush(ModalTheme.TextSub(_isDark)),
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 7, 0, 0)
+                });
 
-                var subBtnRow = new Grid { Margin = new Thickness(0, 14, 0, 0) };
+                var subBtnRow = new Grid { Margin = new Thickness(0, 12, 0, 0) };
                 subBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 subBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
                 subBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2593,9 +2729,17 @@ namespace CareyClash.App
         private void OnImportSubscriptionClicked()
         {
             string input = _txtSubInput != null ? _txtSubInput.Text.Trim() : _settings.SubscriptionUrl;
+            string gUrl = _txtGoogleSubInput != null ? _txtGoogleSubInput.Text.Trim() : (_settings.GoogleLandingSubUrl ?? "");
+            if (string.IsNullOrEmpty(input) && !string.IsNullOrEmpty(gUrl))
+            {
+                // Single subscription pasted in the second box -> promote to primary and enter single-sub dual-channel reuse
+                input = gUrl;
+                gUrl = "";
+                if (_txtSubInput != null) _txtSubInput.Text = input;
+                if (_txtGoogleSubInput != null) _txtGoogleSubInput.Text = "";
+            }
             if (string.IsNullOrEmpty(input)) { ShowModalInfo("请先粘贴下载代理通道或 AI 代理通道订阅链接。"); return; }
-            string gUrl = _txtGoogleSubInput != null ? _txtGoogleSubInput.Text.Trim() : _settings.GoogleLandingSubUrl;
-            if (!string.IsNullOrEmpty(gUrl)) _settings.GoogleLandingSubUrl = gUrl;
+            if (_txtGoogleSubInput != null) _settings.GoogleLandingSubUrl = gUrl;
 
             if (_txtImportBtnLabel != null) _txtImportBtnLabel.Text = "同步中...";
             RunBackground(delegate
@@ -2632,12 +2776,13 @@ namespace CareyClash.App
                         ShowModalInfo("当前未检测到 Wi-Fi 连接（可能正在使用有线网）。");
                         return;
                     }
-                    string cur = (_txtTrustedWifi.Text ?? "").Trim();
+                    string cur = (_txtTrustedWifi != null ? (_txtTrustedWifi.Text ?? "") : (_settings.TrustedWifiSsids ?? "")).Trim();
                     if (cur.IndexOf(ssid, StringComparison.OrdinalIgnoreCase) < 0)
                     {
-                        _txtTrustedWifi.Text = string.IsNullOrEmpty(cur) ? ssid : (cur + "," + ssid);
+                        cur = string.IsNullOrEmpty(cur) ? ssid : (cur + "," + ssid);
                     }
-                    _settings.TrustedWifiSsids = _txtTrustedWifi.Text.Trim();
+                    if (_txtTrustedWifi != null) _txtTrustedWifi.Text = cur;
+                    _settings.TrustedWifiSsids = cur;
                     _settings.OnDemandWifiDirect = true;
                     SettingsStore.Save(_settings);
                     ShowModalInfo("已将当前 Wi-Fi「" + ssid + "」加入信任列表，连上它时将自动直连，离开自动恢复代理。");
@@ -2647,12 +2792,14 @@ namespace CareyClash.App
 
         private void LoadRecentDomains()
         {
+            if (_recentDomainsStack == null) return;
             _recentDomainsStack.Children.Clear();
             RunBackground(delegate
             {
                 var items = _client.FetchRecentDomains(_settings, 10);
                 InvokeUi(delegate
                 {
+                    if (_recentDomainsStack == null) return;
                     _recentDomainsStack.Children.Clear();
                     if (items.Count == 0)
                     {
@@ -3085,6 +3232,7 @@ namespace CareyClash.App
             if (_nodeSubTab == 0)
             {
                 bool usExhausted = ConfigBuilder.IsUsQuotaExhaustedThisMonth(_settings);
+                bool isSingleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(_settings);
                 var aiHdrGrid = new Grid { Margin = new Thickness(6, 4, 2, 8) };
                 aiHdrGrid.Children.Add(new TextBlock
                 {
@@ -3113,9 +3261,11 @@ namespace CareyClash.App
                     Padding = new Thickness(12, 7, 12, 7),
                     Child = new TextBlock
                     {
-                        Text = usExhausted
-                            ? "AI 纯净落地通道 · 支持自由选择任意节点锁定"
-                            : "AI 纯净落地通道 · 支持自由选择任意节点锁定",
+                        Text = isSingleSubReuse
+                            ? "单订阅双通道复用模式 · 已自动关闭链式防自环，可独立锁定 AI 节点"
+                            : (usExhausted
+                                ? "AI 纯净落地通道 · 支持自由选择任意节点锁定"
+                                : "AI 纯净落地通道 · 支持自由选择任意节点锁定"),
                         FontSize = 10.8,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(199, 210, 254) : WpfColor.FromRgb(67, 56, 202))
@@ -3161,9 +3311,13 @@ namespace CareyClash.App
                     for (int i = 0; i < realAiNodes.Count; i++)
                     {
                         var n = realAiNodes[i];
-                        string roleTag = NodeScorer.IsUsNode(n.Name) ? (usExhausted ? "美国·本月超额" : "美国·主用")
-                            : (NodeScorer.IsSingaporeNode(n.Name) ? (usExhausted ? "新加坡·当前" : "新加坡·冷备")
-                            : (NodeScorer.IsJapanNode(n.Name) ? "日本·冷备" : "AI通道"));
+                        string roleTag = isSingleSubReuse
+                            ? (NodeScorer.IsUsNode(n.Name) ? "美国·AI复用"
+                                : (NodeScorer.IsSingaporeNode(n.Name) ? "新加坡·AI复用"
+                                : (NodeScorer.IsJapanNode(n.Name) ? "日本·AI复用" : "AI复用")))
+                            : (NodeScorer.IsUsNode(n.Name) ? (usExhausted ? "美国·本月超额" : "美国·主用")
+                                : (NodeScorer.IsSingaporeNode(n.Name) ? (usExhausted ? "新加坡·当前" : "新加坡·冷备")
+                                : (NodeScorer.IsJapanNode(n.Name) ? "日本·冷备" : "AI通道")));
                         var st = NodeHistoryStore.GetTenDayStats(histDb, n.Name);
                         aiStack.Children.Add(CreateAiNodeRow(n, roleTag, st.Label, i < realAiNodes.Count - 1));
                     }
@@ -3177,14 +3331,18 @@ namespace CareyClash.App
                 var tipStack = new StackPanel();
                 tipStack.Children.Add(new TextBlock
                 {
-                    Text = _settings.EnableAiChainRelay ? "链路模式：下载通道中转 → AI 代理通道落地" : "链路模式：直连 AI 代理通道",
+                    Text = isSingleSubReuse
+                        ? "链路模式：单订阅自动复用双通道（已自动关闭链式代理防自环）"
+                        : (_settings.EnableAiChainRelay ? "链路模式：下载通道中转 → AI 代理通道落地" : "链路模式：直连 AI 代理通道"),
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(ColTextPrimary)
                 });
                 tipStack.Children.Add(new TextBlock
                 {
-                    Text = "Claude、Google、Gemini、Antigravity、ChatGPT、Codex 等 AI 站点自动走这里；YouTube、大文件下载自动分流到「下载代理通道」，不浪费纯净 AI 通道流量。",
+                    Text = isSingleSubReuse
+                        ? "Claude、Google、Gemini、Antigravity、ChatGPT、Codex 等 AI 站点走此处锁定节点；YouTube 与大流量下载走下载通道锁定节点，1 条订阅也能双通道独立分流。"
+                        : "Claude、Google、Gemini、Antigravity、ChatGPT、Codex 等 AI 站点自动走这里；YouTube、大文件下载自动分流到「下载代理通道」，不浪费纯净 AI 通道流量。",
                     FontSize = 11,
                     Foreground = new SolidColorBrush(ColTextSub),
                     TextWrapping = TextWrapping.Wrap,

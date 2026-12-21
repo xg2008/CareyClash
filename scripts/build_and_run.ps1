@@ -83,6 +83,10 @@ $appArgs = @(
     "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
     "src\App\CoreClient.cs", "src\App\AlertWindow.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
 )
+$logoPng = Join-Path $RootDir "assets\careyclash_logo.png"
+if (Test-Path $logoPng) {
+    $appArgs = @("/resource:$logoPng,careyclash_logo.png") + $appArgs
+}
 if (-not [string]::IsNullOrWhiteSpace($iconArg)) {
     $appArgs = @($iconArg) + $appArgs
 }

@@ -21,9 +21,9 @@ namespace CareyClash.Shared
     {
         public static readonly LanguageOption[] AllLanguages = new[]
         {
-            new LanguageOption("zh-CN", "简体中文", "简体中文（默认）"),
+            new LanguageOption("zh-CN", "简体中文", "简体中文"),
             new LanguageOption("zh-TW", "繁體中文", "繁体中文"),
-            new LanguageOption("en-US", "English", "英语"),
+            new LanguageOption("en-US", "English", "English (Default)"),
             new LanguageOption("ja-JP", "日本語", "日语"),
             new LanguageOption("ko-KR", "한국어", "韩语"),
             new LanguageOption("fr-FR", "Français", "法语"),
@@ -115,7 +115,7 @@ namespace CareyClash.Shared
 
         public static string T(string lang, string key, string fallbackZh)
         {
-            if (string.IsNullOrEmpty(lang)) lang = "zh-CN";
+            if (string.IsNullOrEmpty(lang)) lang = "en-US";
             Dictionary<string, string> map;
             if (Dict.TryGetValue(lang, out map) && map.ContainsKey(key)) return map[key];
             if (!lang.StartsWith("zh", StringComparison.OrdinalIgnoreCase) && Dict["en-US"].ContainsKey(key))

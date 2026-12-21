@@ -52,6 +52,21 @@ namespace CareyClash.Shared
             SyncGoogleLandingSubscription(settings, out err);
         }
 
+        public static bool HasDedicatedGoogleLandingSubscription(AppSettings settings)
+        {
+            if (settings == null || string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl)) return false;
+            try
+            {
+                return File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
+            }
+            catch { return false; }
+        }
+
+        public static bool IsSingleSubscriptionReuseMode(AppSettings settings)
+        {
+            return !HasDedicatedGoogleLandingSubscription(settings);
+        }
+
         public static int ImportFromTextOrUrl(string input, AppSettings settings, out string summary)
         {
             string trimmed = (input ?? "").Trim();
@@ -81,17 +96,29 @@ namespace CareyClash.Shared
             settings.RawConfigPath = AppPaths.RawSubscriptionPath;
             settings.LastUpdatedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
 
-            // Also sync Google AI landing subscription and report honest status
-            string gErr;
-            bool gOk = SyncGoogleLandingSubscription(settings, out gErr);
-            bool hasGoogleFile = File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
+            bool hasSecondSubUrl = !string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl);
+            string gErr = "";
+            bool gOk = false;
+            if (hasSecondSubUrl)
+            {
+                gOk = SyncGoogleLandingSubscription(settings, out gErr);
+            }
+            else
+            {
+                // Single-subscription mode: remove stale secondary subscription file so AI channel cleanly reuses main nodes
+                try { if (File.Exists(AppPaths.GoogleSubPath)) File.Delete(AppPaths.GoogleSubPath); } catch { }
+            }
+            bool hasGoogleFile = hasSecondSubUrl && File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
+            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
 
             int nodeCount = BuildRuntimeConfig(rawContent, settings);
             SettingsStore.Save(settings);
             if (gOk || hasGoogleFile)
-                summary = string.Format("双通道配置已更新：下载通道 {0} 节点 + AI 代理通道 ({1})。", nodeCount, settings.AiGroupName);
+                summary = string.Format("双通道配置已更新：下载通道 {0} 节点 + AI 代理通道 ({1})。", nodeCount, aiGroupName);
+            else if (!hasSecondSubUrl)
+                summary = string.Format("单订阅双通道已启用：共 {0} 个节点，AI 代理组 ({1}) 已自动复用全部节点并关闭链式代理防自环，可与下载通道分别锁定不同节点。", nodeCount, aiGroupName);
             else
-                summary = string.Format("下载通道已更新 ({0} 节点)，但 AI 通道订阅拉取失败：{1}", nodeCount, string.IsNullOrEmpty(gErr) ? "未配置或网络超时" : gErr);
+                summary = string.Format("下载通道已更新 ({0} 节点)，AI 通道订阅拉取失败（{1}），已自动降级为单订阅双通道复用（防自环）。", nodeCount, string.IsNullOrEmpty(gErr) ? "网络超时" : gErr);
             return nodeCount;
         }
 
@@ -193,8 +220,11 @@ namespace CareyClash.Shared
             foreach (string p in yamlProxies) sb.AppendLine(p);
             foreach (string gp in googleProxyBlocks) sb.AppendLine(gp);
 
+            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+            bool hasAiGroup = googleNodeNames.Count > 0 || nodeNames.Count > 0;
+
             sb.AppendLine("proxy-groups:");
-            AppendAiProxyGroup(sb, settings, primaryGroup, googleNodeNames);
+            AppendAiProxyGroup(sb, settings, primaryGroup, googleNodeNames, nodeNames);
             sb.AppendLine("  - name: CareyProxy");
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
@@ -202,7 +232,7 @@ namespace CareyClash.Shared
             sb.AppendLine("      - DIRECT");
 
             sb.AppendLine("rules:");
-            AppendInjectedRules(sb, settings, primaryGroup, googleNodeNames.Count > 0 ? settings.AiGroupName : primaryGroup);
+            AppendInjectedRules(sb, settings, primaryGroup, hasAiGroup ? aiGroupName : primaryGroup);
             sb.AppendLine("  - DOMAIN-SUFFIX,local,DIRECT");
             sb.AppendLine("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
             sb.AppendLine("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
@@ -228,6 +258,7 @@ namespace CareyClash.Shared
             proxyBlocks = new List<string>();
             nodeNames = new List<string>();
 
+            if (settings == null || string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl)) return;
             if (!File.Exists(AppPaths.GoogleSubPath)) return;
             string raw = File.ReadAllText(AppPaths.GoogleSubPath, Encoding.UTF8);
             if (string.IsNullOrWhiteSpace(raw)) return;
@@ -380,14 +411,31 @@ namespace CareyClash.Shared
             return candidate;
         }
 
-        private static void AppendAiProxyGroup(StringBuilder sb, AppSettings settings, string primaryGroup, List<string> googleNodeNames)
+        private static void AppendAiProxyGroup(StringBuilder sb, AppSettings settings, string primaryGroup, List<string> googleNodeNames, List<string> fallbackMainNodes)
         {
-            if (googleNodeNames == null || googleNodeNames.Count == 0) return;
+            bool hasDedicatedAi = googleNodeNames != null && googleNodeNames.Count > 0;
+            var sourceNodes = new List<string>();
+            if (hasDedicatedAi)
+            {
+                sourceNodes.AddRange(googleNodeNames);
+            }
+            else if (fallbackMainNodes != null && fallbackMainNodes.Count > 0)
+            {
+                // Single-Subscription Auto-Reuse Dual-Channel:
+                // Reuse all valid nodes from the single subscription directly (no dialer-proxy -> zero self-loop)
+                foreach (string n in fallbackMainNodes)
+                {
+                    if (!string.IsNullOrWhiteSpace(n) && !NodeScorer.IsInfoNode(n) && !sourceNodes.Contains(n))
+                        sourceNodes.Add(n);
+                }
+            }
+            if (sourceNodes.Count == 0) return;
+
             string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
 
             // Put current preferred node first in the list:
             // If current month == UsQuotaExhaustedMonth, put Singapore first; otherwise put US first!
-            var ordered = new List<string>(googleNodeNames);
+            var ordered = new List<string>(sourceNodes);
             bool usExhausted = IsUsQuotaExhaustedThisMonth(settings);
             ordered.Sort(delegate(string a, string b)
             {
@@ -398,7 +446,10 @@ namespace CareyClash.Shared
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
             foreach (string gn in ordered) sb.AppendLine("      - " + YamlQuote(gn));
-            sb.AppendLine("      - " + YamlQuote(primaryGroup));
+            if (hasDedicatedAi)
+                sb.AppendLine("      - " + YamlQuote(primaryGroup));
+            else
+                sb.AppendLine("      - DIRECT");
         }
 
         public static bool IsUsQuotaExhaustedThisMonth(AppSettings settings)
@@ -528,6 +579,7 @@ namespace CareyClash.Shared
             bool inProxyGroups = false;
             string currentGroupName = "";
             var existingProxyNames = new HashSet<string>(StringComparer.Ordinal);
+            var mainNodeNames = new List<string>();
 
             for (int i = 0; i < lines.Length; i++)
             {
@@ -553,13 +605,22 @@ namespace CareyClash.Shared
                         {
                             string nm = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
                                 : (!string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[3].Value.Trim());
-                            if (!string.IsNullOrEmpty(nm)) existingProxyNames.Add(nm);
+                            if (!string.IsNullOrEmpty(nm))
+                            {
+                                existingProxyNames.Add(nm);
+                                if (!NodeScorer.IsInfoNode(nm) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
+                            }
                         }
                     }
                     else if (t.StartsWith("- name:"))
                     {
                         proxyCount++;
-                        existingProxyNames.Add(UnquoteYaml(t.Substring(7).Trim()));
+                        string nm = UnquoteYaml(t.Substring(7).Trim());
+                        if (!string.IsNullOrEmpty(nm))
+                        {
+                            existingProxyNames.Add(nm);
+                            if (!NodeScorer.IsInfoNode(nm) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
+                        }
                     }
                 }
                 else if (inProxyGroups)
@@ -597,11 +658,13 @@ namespace CareyClash.Shared
 
             string primaryGroup = string.IsNullOrEmpty(detectedSelectGroup) ? "GLOBAL" : detectedSelectGroup;
 
-            // Extract Google AI landing proxies and wrap with dialer-proxy -> primaryGroup
+            // Extract Google AI landing proxies and wrap with dialer-proxy -> primaryGroup (only when secondary AI sub exists)
             List<string> googleProxyBlocks;
             List<string> googleNodeNames;
             ExtractGoogleLandingProxies(settings, primaryGroup, existingProxyNames, out googleProxyBlocks, out googleNodeNames);
-            string aiGroup = googleNodeNames.Count > 0 ? settings.AiGroupName : primaryGroup;
+            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+            bool hasAiGroup = googleNodeNames.Count > 0 || mainNodeNames.Count > 0;
+            string aiGroup = hasAiGroup ? aiGroupName : primaryGroup;
 
             var keptBody = new StringBuilder();
             bool skippingSection = false;
@@ -690,9 +753,9 @@ namespace CareyClash.Shared
                     foreach (string gp in googleProxyBlocks) keptBody.AppendLine(gp);
                     injectedGoogleProxies = true;
                 }
-                else if (!injectedAiGroup && t.Equals("proxy-groups:", StringComparison.OrdinalIgnoreCase) && googleNodeNames.Count > 0)
+                else if (!injectedAiGroup && t.Equals("proxy-groups:", StringComparison.OrdinalIgnoreCase) && hasAiGroup)
                 {
-                    AppendAiProxyGroup(keptBody, settings, primaryGroup, googleNodeNames);
+                    AppendAiProxyGroup(keptBody, settings, primaryGroup, googleNodeNames, mainNodeNames);
                     injectedAiGroup = true;
                 }
                 else if (t.Equals("rules:", StringComparison.OrdinalIgnoreCase))

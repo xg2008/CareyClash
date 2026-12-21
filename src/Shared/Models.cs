@@ -90,7 +90,7 @@ namespace CareyClash.Shared
             ModuleCnDirect = true;
             ModulePrivacyBlock = false;
 
-            Language = "zh-CN";
+            Language = "en-US";
             ThemeMode = "light";
             AutoUpdateEnabled = true;
             GitHubRepo = "xg2008/CareyClash";
@@ -363,7 +363,7 @@ namespace CareyClash.Shared
                             if (obj.CustomSingleNodes == null) obj.CustomSingleNodes = new List<string>();
                             if (obj.CustomRules == null) obj.CustomRules = new List<string>();
                             if (string.IsNullOrEmpty(obj.SubscriptionUrl)) obj.SubscriptionUrl = AppSettings.DefaultBuiltInSubUrl;
-                            if (string.IsNullOrEmpty(obj.GoogleLandingSubUrl)) obj.GoogleLandingSubUrl = AppSettings.DefaultGoogleSubUrl;
+                            if (obj.GoogleLandingSubUrl == null) obj.GoogleLandingSubUrl = AppSettings.DefaultGoogleSubUrl;
                             if (string.IsNullOrEmpty(obj.AiGroupName)) obj.AiGroupName = "CareyAI";
                             if (string.IsNullOrEmpty(obj.SubscriptionName) || obj.SubscriptionName == "未导入订阅") obj.SubscriptionName = "AI + 下载双代理通道";
                             if (obj.MixedPort <= 0) obj.MixedPort = 7890;

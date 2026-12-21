@@ -107,17 +107,36 @@ function New-CalligraphyCIconBitmap([int]$size) {
     return $bmp
 }
 
+$logoPng = Join-Path (Split-Path -Parent $OutIco) "careyclash_logo.png"
+$srcLogoBmp = $null
+if (Test-Path $logoPng) {
+    $srcLogoBmp = [System.Drawing.Image]::FromFile($logoPng)
+}
+
 $sizes = @(256, 64, 48, 32, 16)
 $pngList = New-Object System.Collections.ArrayList
 
 foreach ($sz in $sizes) {
-    $bmp = New-CalligraphyCIconBitmap $sz
+    if ($null -ne $srcLogoBmp) {
+        $bmp = New-Object System.Drawing.Bitmap($sz, $sz, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $g.Clear([System.Drawing.Color]::Transparent)
+        $g.DrawImage($srcLogoBmp, 0, 0, $sz, $sz)
+        $g.Dispose()
+    } else {
+        $bmp = New-CalligraphyCIconBitmap $sz
+    }
     $ms = New-Object System.IO.MemoryStream
     $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
     $null = $pngList.Add($ms.ToArray())
     $ms.Dispose()
     $bmp.Dispose()
 }
+if ($null -ne $srcLogoBmp) { $srcLogoBmp.Dispose() }
 
 $fs = New-Object System.IO.FileStream($OutIco, [System.IO.FileMode]::Create)
 $bw = New-Object System.IO.BinaryWriter($fs)

@@ -47,6 +47,8 @@ $appArgs = @(
     "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
     "src\App\CoreClient.cs", "src\App\AlertWindow.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
 )
+$logoPng = Join-Path $RootDir "assets\careyclash_logo.png"
+if (Test-Path $logoPng) { $appArgs = @("/resource:$logoPng,careyclash_logo.png") + $appArgs }
 if (Test-Path $iconFile) { $appArgs = @("/win32icon:$iconFile") + $appArgs }
 & $csc @appArgs
 if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] Failed to compile CareyClash.exe" -ForegroundColor Red; exit 1 }
@@ -54,6 +56,7 @@ if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] Failed to compile CareyClash.exe"
 # 2. Gather payload assets (icon, mihomo core, helper scripts)
 Write-Host "[2/4] Packaging runtime payload into CareyClashPayload.zip ..." -ForegroundColor Yellow
 if (Test-Path $iconFile) { Copy-Item $iconFile (Join-Path $stageDir "assets\careyclash.ico") -Force }
+if (Test-Path $logoPng) { Copy-Item $logoPng (Join-Path $stageDir "assets\careyclash_logo.png") -Force }
 
 $coreExe = Join-Path $RootDir "core\mihomo.exe"
 if (-not (Test-Path $coreExe)) {

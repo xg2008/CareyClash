@@ -466,16 +466,24 @@ namespace CareyClash.Service
                 string currentYm = DateTime.Now.ToString("yyyy-MM");
                 _lastCheckedRolloverYm = currentYm;
 
+                bool singleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
                 string target = "";
-                if (!usExhausted)
+                if (singleSubReuse && !string.IsNullOrEmpty(settings.AiSelectedNode) && aiNodes.Contains(settings.AiSelectedNode))
                 {
-                    // From 1st of next month (or normal months), prefer US Google node
-                    foreach (string n in aiNodes) { if (NodeScorer.IsUsNode(n)) { target = n; break; } }
+                    target = settings.AiSelectedNode;
                 }
-                else
+                if (string.IsNullOrEmpty(target))
                 {
-                    // Current month US quota exhausted & JP unavailable -> use Singapore
-                    foreach (string n in aiNodes) { if (NodeScorer.IsSingaporeNode(n)) { target = n; break; } }
+                    if (!usExhausted)
+                    {
+                        // From 1st of next month (or normal months), prefer US node
+                        foreach (string n in aiNodes) { if (NodeScorer.IsUsNode(n)) { target = n; break; } }
+                    }
+                    else
+                    {
+                        // Current month US quota exhausted -> use Singapore
+                        foreach (string n in aiNodes) { if (NodeScorer.IsSingaporeNode(n)) { target = n; break; } }
+                    }
                 }
                 if (string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(settings.AiSelectedNode) && aiNodes.Contains(settings.AiSelectedNode))
                     target = settings.AiSelectedNode;
@@ -485,7 +493,7 @@ namespace CareyClash.Service
                 _activeAiNode = target;
                 settings.AiSelectedNode = target;
                 SettingsStore.Save(settings);
-                Log("CareyAI Google landing node active: " + target + (usExhausted ? " (US exhausted this month -> SG)" : " (US primary)"));
+                Log("CareyAI node active: " + target + (singleSubReuse ? " (single-sub dual-channel reuse, chain relay auto-disabled)" : (usExhausted ? " (US exhausted this month -> SG)" : " (US primary)")));
             }
             catch (Exception ex) { Log("EnsureDefaultAiNodeSelected warn: " + ex.Message); }
         }

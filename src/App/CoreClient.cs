@@ -135,6 +135,9 @@ namespace CareyClash.App
             local.ActiveAiNode = settings.AiSelectedNode ?? "";
             local.HealthState = local.CoreRunning ? "ok" : "stopped";
             local.LastHealReason = local.CoreRunning ? "本地直连模式" : "待命";
+            local.AiHealthy = local.CoreRunning;
+            local.AiExitIp = "--";
+            local.KillSwitchActive = File.Exists(AppPaths.KillSwitchMarkerPath);
             return local;
         }
 
@@ -346,6 +349,95 @@ namespace CareyClash.App
             StopLocalCore();
             Thread.Sleep(250);
             StartLocalCore(settings);
+        }
+
+        public void HotReloadConfig(AppSettings settings)
+        {
+            if (settings.DisableSystemProxy) DisableWindowsSystemProxy();
+            try { ConfigBuilder.RebuildFromSaved(settings); } catch { }
+            var st = GetDaemonStatus(settings);
+            if (st.ServiceReachable)
+            {
+                try
+                {
+                    HttpRequest("POST", BuildLoopbackUri(settings.ServicePort, "/reload"), "{}", null, 10000);
+                    return;
+                }
+                catch { }
+            }
+            if (st.CoreRunning)
+            {
+                try
+                {
+                    string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "path", AppPaths.RuntimeConfigPath } });
+                    HttpRequest("PUT", BuildLoopbackUri(settings.ControllerPort, "/configs?force=true"), body, settings.ControllerSecret, 6000);
+                    return;
+                }
+                catch { }
+            }
+            RestartCore(settings);
+        }
+
+        public string ResetAiIpGuard(AppSettings settings, bool updateLockedIp)
+        {
+            var st = GetDaemonStatus(settings);
+            if (st.ServiceReachable)
+            {
+                string path = updateLockedIp ? "/ai_guard_reset?update=1" : "/ai_guard_reset";
+                string json = HttpRequest("POST", BuildLoopbackUri(settings.ServicePort, path), "{}", null, 10000);
+                try
+                {
+                    var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+                    if (d != null && d.ContainsKey("lockedIp") && d["lockedIp"] != null)
+                    {
+                        string lip = d["lockedIp"].ToString().Trim();
+                        if (updateLockedIp && !string.IsNullOrEmpty(lip))
+                        {
+                            settings.LockedAiExitIp = lip;
+                            settings.AiIpGuardEnabled = true;
+                            SettingsStore.Save(settings);
+                        }
+                        return lip;
+                    }
+                }
+                catch { }
+                return settings.LockedAiExitIp ?? "";
+            }
+
+            string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+            string target = settings.AiSelectedNode ?? "";
+            if (string.IsNullOrEmpty(target) || string.Equals(target, "REJECT", StringComparison.OrdinalIgnoreCase))
+            {
+                string curAi;
+                var list = FetchAiGroupNodes(settings, out curAi);
+                foreach (var n in list)
+                {
+                    if (!n.IsGroup && n.Name != "REJECT" && n.Name != "DIRECT" && n.Name != settings.PrimaryGroupName)
+                    {
+                        target = n.Name;
+                        break;
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(target))
+            {
+                SelectGroupNode(settings, aiGroup, target, true);
+            }
+            try { HttpRequest("DELETE", BuildLoopbackUri(settings.ControllerPort, "/connections"), null, settings.ControllerSecret, 2500); } catch { }
+            if (updateLockedIp)
+            {
+                Thread.Sleep(500);
+                string aiIp, dlIp;
+                FetchDualChannelIps(settings, out aiIp, out dlIp);
+                if (!string.IsNullOrEmpty(aiIp) && aiIp != "--")
+                {
+                    settings.LockedAiExitIp = aiIp;
+                    settings.AiIpGuardEnabled = true;
+                    SettingsStore.Save(settings);
+                    return aiIp;
+                }
+            }
+            return settings.LockedAiExitIp ?? "";
         }
 
         public void TriggerHeal(AppSettings settings)
@@ -567,7 +659,7 @@ namespace CareyClash.App
             res.CheckedAt = DateTime.Now.ToString("HH:mm:ss");
             res.CoreRunning = st.CoreRunning;
             res.ServiceRunning = st.ServiceReachable;
-            res.CurrentNodeName = !string.IsNullOrEmpty(st.ActiveAiNode) ? (st.ActiveAiNode + " (谷歌AI通道)") : (currentNode ?? "");
+            res.CurrentNodeName = !string.IsNullOrEmpty(st.ActiveAiNode) ? (st.ActiveAiNode + " (AI代理通道)") : (currentNode ?? "");
             res.TunOn = settings.TunEnabled;
             res.StrictRouteOn = settings.StrictRoute;
             res.SystemProxyOff = !IsWindowsSystemProxyEnabled();
@@ -581,6 +673,37 @@ namespace CareyClash.App
             res.BrowserDohSafe = dohSafe;
             res.BrowserCount = browserCnt;
             res.BrowserDohSummary = dohSummary;
+
+            bool ipv6Safe;
+            string ipv6Summary;
+            CheckPhysicalAdaptersIpv6(out ipv6Safe, out ipv6Summary);
+            res.Ipv6DisabledSafe = ipv6Safe;
+            res.Ipv6Summary = ipv6Summary;
+
+            bool ksActive;
+            string ksSummary;
+            CheckKillSwitchStatus(out ksActive, out ksSummary);
+            res.KillSwitchActive = ksActive;
+            res.KillSwitchSummary = ksSummary;
+
+            if (settings.AiIpGuardEnabled && !string.IsNullOrWhiteSpace(settings.LockedAiExitIp))
+            {
+                if (st.AiIpDriftDetected)
+                {
+                    res.AiIpGuardSafe = false;
+                    res.AiIpGuardSummary = "IP 漂移已熔断！锁定 " + settings.LockedAiExitIp.Trim();
+                }
+                else
+                {
+                    res.AiIpGuardSafe = true;
+                    res.AiIpGuardSummary = "已开启 IP 锁 (" + settings.LockedAiExitIp.Trim() + ")";
+                }
+            }
+            else
+            {
+                res.AiIpGuardSafe = false;
+                res.AiIpGuardSummary = "未开启 AI IP 漂移熔断锁";
+            }
 
             if (!st.CoreRunning) return res;
 
@@ -681,6 +804,114 @@ namespace CareyClash.App
             }
             catch { }
             return "--";
+        }
+
+        public void CheckPhysicalAdaptersIpv6(out bool allDisabled, out string summary)
+        {
+            allDisabled = false;
+            summary = "未检测";
+            try
+            {
+                string scriptPath = Path.Combine(AppPaths.ScriptsDir, "disable_ipv6.ps1");
+                if (!File.Exists(scriptPath))
+                {
+                    summary = "缺少 scripts\\disable_ipv6.ps1";
+                    return;
+                }
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -Action check", scriptPath),
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                string output = "";
+                using (var p = Process.Start(psi))
+                {
+                    output = p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(6000);
+                }
+                if (string.IsNullOrWhiteSpace(output))
+                {
+                    summary = "未能读取物理网卡状态";
+                    return;
+                }
+                var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(output.Trim());
+                if (d != null)
+                {
+                    bool allDis = d.ContainsKey("allDisabled") && d["allDisabled"] != null && Convert.ToBoolean(d["allDisabled"]);
+                    int enabledCnt = d.ContainsKey("enabledCount") && d["enabledCount"] != null ? Convert.ToInt32(d["enabledCount"]) : 0;
+                    int totalCnt = d.ContainsKey("totalPhysicalCount") && d["totalPhysicalCount"] != null ? Convert.ToInt32(d["totalPhysicalCount"]) : 0;
+                    allDisabled = allDis;
+                    if (totalCnt == 0)
+                    {
+                        allDisabled = true;
+                        summary = "未检测到启用中的物理网卡";
+                    }
+                    else if (allDis)
+                    {
+                        summary = string.Format("共 {0} 张物理网卡已全部安全关闭 IPv6", totalCnt);
+                    }
+                    else
+                    {
+                        summary = string.Format("检测 {0} 张物理网卡，仍有 {1} 张开启 IPv6（点右侧一键关闭）", totalCnt, enabledCnt);
+                    }
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                summary = "检测异常：" + ex.Message;
+            }
+        }
+
+        public void CheckKillSwitchStatus(out bool active, out string summary)
+        {
+            active = false;
+            summary = "未开启（建议极严零泄露场景开启）";
+            try
+            {
+                string scriptPath = Path.Combine(AppPaths.ScriptsDir, "killswitch_fw.ps1");
+                if (File.Exists(scriptPath))
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = "powershell.exe",
+                        Arguments = string.Format("-NoProfile -ExecutionPolicy Bypass -File \"{0}\" -Action status", scriptPath),
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardOutput = true,
+                        StandardOutputEncoding = Encoding.UTF8
+                    };
+                    string output = "";
+                    using (var p = Process.Start(psi))
+                    {
+                        output = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(5000);
+                    }
+                    if (!string.IsNullOrWhiteSpace(output) && string.Equals(output.Trim(), "ACTIVE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        active = true;
+                        summary = "已开启（仅放行 Mihomo / 局域网 / Tailscale，阻断公网直连与 IPv6）";
+                        return;
+                    }
+                }
+                else if (File.Exists(AppPaths.KillSwitchMarkerPath))
+                {
+                    active = true;
+                    summary = "已开启（状态标记生效中）";
+                }
+            }
+            catch
+            {
+                if (File.Exists(AppPaths.KillSwitchMarkerPath))
+                {
+                    active = true;
+                    summary = "已开启（状态标记生效中）";
+                }
+            }
         }
 
         public static void CheckAllBrowsersSecureDns(out bool allSafe, out int foundCount, out string summary)
@@ -959,7 +1190,7 @@ namespace CareyClash.App
 
             settings.CustomRules.Add(ruleLine);
             SettingsStore.Save(settings);
-            RestartCore(settings);
+            HotReloadConfig(settings);
             return ruleLine;
         }
 
@@ -972,40 +1203,59 @@ namespace CareyClash.App
 
         private static readonly string[] CompetingProxyProcessNames = new[]
         {
-            "flclashcore", "flclash", "clash-verge", "clash-nyanpasu", "clash-meta",
-            "clash", "clash for windows", "v2rayn", "v2ray", "xray", "sing-box",
-            "hiddify", "hiddify-cli", "nekoray", "nekobox", "nekobox_core", "shadowsocks"
+            "flclashcore", "flclash",
+            "nano", "nanoclash", "clash-nano",
+            "clash-verge", "verge-mihomo",
+            "clash-nyanpasu", "nyanpasu",
+            "clashmi",
+            "clash", "clash for windows",
+            "v2rayn", "v2ray", "xray", "sing-box",
+            "hiddify", "hiddify-cli",
+            "nekoray", "nekobox", "nekobox_core",
+            "shadowsocks"
         };
+
+        private static string NormalizeFullPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            try { return Path.GetFullPath(path).TrimEnd('\\'); }
+            catch { return path.Trim(); }
+        }
 
         public string DetectCompetingProxyProcess()
         {
             try
             {
                 int ourCoreCount = 0;
-                string ownExe = AppPaths.CoreExePath ?? "";
+                string ownExe = NormalizeFullPath(AppPaths.CoreExePath ?? "");
                 foreach (var p in Process.GetProcesses())
                 {
                     try
                     {
                         string pn = (p.ProcessName ?? "").Trim();
                         string pl = pn.ToLowerInvariant();
+                        if (string.IsNullOrEmpty(pl)) continue;
+                        if (pl.Contains("careyclash") || pl.Contains("tailscale")) continue;
+
+                        if (pl == "mihomo" || pl.StartsWith("clash-meta", StringComparison.OrdinalIgnoreCase))
+                        {
+                            ourCoreCount++;
+                            try
+                            {
+                                string exePath = NormalizeFullPath(p.MainModule != null ? p.MainModule.FileName : "");
+                                if (!string.IsNullOrEmpty(exePath) && !string.Equals(exePath, ownExe, StringComparison.OrdinalIgnoreCase))
+                                    return "其他 Mihomo 内核";
+                            }
+                            catch { }
+                            continue;
+                        }
+
                         foreach (string target in CompetingProxyProcessNames)
                         {
                             if (pl == target)
                             {
                                 return FormatCompetingName(pn);
                             }
-                        }
-                        if (pl == "mihomo" || pl == "clash-meta-alpha")
-                        {
-                            ourCoreCount++;
-                            try
-                            {
-                                string exePath = p.MainModule != null ? p.MainModule.FileName : "";
-                                if (!string.IsNullOrEmpty(exePath) && !string.Equals(exePath, ownExe, StringComparison.OrdinalIgnoreCase))
-                                    return "其他 Mihomo 内核";
-                            }
-                            catch { }
                         }
                     }
                     catch { }
@@ -1021,8 +1271,10 @@ namespace CareyClash.App
         {
             string l = (procName ?? "").ToLowerInvariant();
             if (l.Contains("flclash")) return "FlClash";
+            if (l == "nano" || l.Contains("nanoclash") || l.Contains("clash-nano")) return "Nano Clash";
             if (l.Contains("verge")) return "Clash Verge";
             if (l.Contains("nyanpasu")) return "Clash Nyanpasu";
+            if (l.Contains("clashmi")) return "ClashMi";
             if (l.Contains("v2ray")) return "v2rayN";
             if (l.Contains("xray")) return "Xray";
             if (l.Contains("sing-box")) return "sing-box";
@@ -1166,7 +1418,7 @@ namespace CareyClash.App
 
         public void ForceTakeoverAndRestartCore(AppSettings settings)
         {
-            string ownExe = AppPaths.CoreExePath ?? "";
+            string ownExe = NormalizeFullPath(AppPaths.CoreExePath ?? "");
             try
             {
                 foreach (var p in Process.GetProcesses())
@@ -1174,20 +1426,26 @@ namespace CareyClash.App
                     try
                     {
                         string pl = (p.ProcessName ?? "").Trim().ToLowerInvariant();
+                        if (string.IsNullOrEmpty(pl)) continue;
+                        if (pl.Contains("careyclash") || pl.Contains("tailscale")) continue;
+
                         bool shouldKill = false;
-                        foreach (string target in CompetingProxyProcessNames)
-                        {
-                            if (pl == target) { shouldKill = true; break; }
-                        }
-                        if (!shouldKill && (pl == "mihomo" || pl == "clash-meta-alpha"))
+                        if (pl == "mihomo" || pl.StartsWith("clash-meta", StringComparison.OrdinalIgnoreCase))
                         {
                             try
                             {
-                                string exePath = p.MainModule != null ? p.MainModule.FileName : "";
+                                string exePath = NormalizeFullPath(p.MainModule != null ? p.MainModule.FileName : "");
                                 if (!string.IsNullOrEmpty(exePath) && !string.Equals(exePath, ownExe, StringComparison.OrdinalIgnoreCase))
                                     shouldKill = true;
                             }
                             catch { }
+                        }
+                        else
+                        {
+                            foreach (string target in CompetingProxyProcessNames)
+                            {
+                                if (pl == target) { shouldKill = true; break; }
+                            }
                         }
                         if (shouldKill)
                         {

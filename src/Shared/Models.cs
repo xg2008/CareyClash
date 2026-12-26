@@ -7,7 +7,7 @@ namespace CareyClash.Shared
 {
     public class AppSettings
     {
-        public const string AppVersion = "1.01";
+        public const string AppVersion = "1.02";
         public const string EditionTag = "公开版";
         public const string DefaultBuiltInSubUrl = "";
         public const string DefaultGoogleSubUrl = "";
@@ -47,6 +47,14 @@ namespace CareyClash.Shared
         public bool AutoUpdateEnabled { get; set; }
         public string GitHubRepo { get; set; }
         public string NodePriorityOrder { get; set; } // e.g. "JP,SG,US,TW,GB,DE,KR"
+
+        // v1.02 Ultra-Strict Zero-Leak & Always-On Hardening Settings
+        public bool EnableHighAvailRelay { get; set; }
+        public bool KillSwitchEnabled { get; set; }
+        public bool AiIpGuardEnabled { get; set; }
+        public string LockedAiExitIp { get; set; }
+        public bool ServerAlwaysOnMode { get; set; }
+        public bool SovereigntyGuardEnabled { get; set; }
 
         public int MixedPort { get; set; }
         public int ControllerPort { get; set; }
@@ -96,7 +104,14 @@ namespace CareyClash.Shared
             GitHubRepo = "xg2008/CareyClash";
             NodePriorityOrder = "JP,SG,US,TW,GB,DE,KR";
 
-            MixedPort = 7890;
+            EnableHighAvailRelay = true;
+            KillSwitchEnabled = false;
+            AiIpGuardEnabled = false;
+            LockedAiExitIp = "";
+            ServerAlwaysOnMode = false;
+            SovereigntyGuardEnabled = true;
+
+            MixedPort = 27890;
             ControllerPort = 29090;
             ServicePort = 29091;
             ControllerSecret = "careyclash-local-secret";
@@ -152,6 +167,13 @@ namespace CareyClash.Shared
         public string DefaultTaiwanNode { get; set; }
         public int DefaultTaiwanDelay { get; set; }
         public List<RecommendedNode> RecommendedNodes { get; set; }
+        public bool AiHealthy { get; set; }
+        public string AiExitIp { get; set; }
+        public bool AiIpDriftDetected { get; set; }
+        public string AiIpDriftMessage { get; set; }
+        public bool KillSwitchActive { get; set; }
+        public string LastTakeoverReason { get; set; }
+        public int TakeoverCount { get; set; }
 
         public DaemonStatus()
         {
@@ -171,6 +193,13 @@ namespace CareyClash.Shared
             DefaultTaiwanNode = "";
             DefaultTaiwanDelay = -1;
             RecommendedNodes = new List<RecommendedNode>();
+            AiHealthy = true;
+            AiExitIp = "--";
+            AiIpDriftDetected = false;
+            AiIpDriftMessage = "";
+            KillSwitchActive = false;
+            LastTakeoverReason = "";
+            TakeoverCount = 0;
         }
     }
 
@@ -301,6 +330,12 @@ namespace CareyClash.Shared
         public bool BrowserDohSafe { get; set; }
         public int BrowserCount { get; set; }
         public string BrowserDohSummary { get; set; }
+        public bool Ipv6DisabledSafe { get; set; }
+        public string Ipv6Summary { get; set; }
+        public bool KillSwitchActive { get; set; }
+        public string KillSwitchSummary { get; set; }
+        public bool AiIpGuardSafe { get; set; }
+        public string AiIpGuardSummary { get; set; }
         public string CheckedAt { get; set; }
 
         public ClaudeCheckResult()
@@ -311,6 +346,12 @@ namespace CareyClash.Shared
             BrowserDohSafe = true;
             BrowserCount = 0;
             BrowserDohSummary = "未检测到浏览器";
+            Ipv6DisabledSafe = false;
+            Ipv6Summary = "未检测";
+            KillSwitchActive = false;
+            KillSwitchSummary = "未开启";
+            AiIpGuardSafe = false;
+            AiIpGuardSummary = "未锁定";
             CheckedAt = "--:--";
         }
     }
@@ -340,6 +381,7 @@ namespace CareyClash.Shared
         public static string NodeHistoryPath { get { return Path.Combine(DataDir, "node_history.json"); } }
         public static string ServiceLogPath { get { return Path.Combine(DataDir, "service.log"); } }
         public static string CoreLogPath { get { return Path.Combine(DataDir, "mihomo.log"); } }
+        public static string KillSwitchMarkerPath { get { return Path.Combine(DataDir, "killswitch.active"); } }
         public static string ScriptsDir { get { return Path.Combine(BaseDir, "scripts"); } }
     }
 
@@ -366,7 +408,7 @@ namespace CareyClash.Shared
                             if (obj.GoogleLandingSubUrl == null) obj.GoogleLandingSubUrl = AppSettings.DefaultGoogleSubUrl;
                             if (string.IsNullOrEmpty(obj.AiGroupName)) obj.AiGroupName = "CareyAI";
                             if (string.IsNullOrEmpty(obj.SubscriptionName) || obj.SubscriptionName == "未导入订阅") obj.SubscriptionName = "AI + 下载双代理通道";
-                            if (obj.MixedPort <= 0) obj.MixedPort = 7890;
+                            if (obj.MixedPort <= 0) obj.MixedPort = 27890;
                             if (obj.ControllerPort <= 0) obj.ControllerPort = 29090;
                             if (obj.ServicePort <= 0) obj.ServicePort = 29091;
                             if (string.IsNullOrEmpty(obj.ControllerSecret)) obj.ControllerSecret = "careyclash-local-secret";
@@ -376,6 +418,7 @@ namespace CareyClash.Shared
                             if (obj.TrustedWifiSsids == null) obj.TrustedWifiSsids = "";
                             if (string.IsNullOrEmpty(obj.TestTargetMode)) obj.TestTargetMode = "cloudflare";
                             if (obj.UsQuotaExhaustedMonth == null) obj.UsQuotaExhaustedMonth = "";
+                            if (obj.LockedAiExitIp == null) obj.LockedAiExitIp = "";
                             return obj;
                         }
                     }

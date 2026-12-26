@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Text;
@@ -10,6 +11,7 @@ namespace CareyClash.Shared
 {
     public static class ConfigBuilder
     {
+        private static readonly object RuntimeConfigLock = new object();
         public static string DownloadSubscription(string url)
         {
             ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
@@ -72,54 +74,296 @@ namespace CareyClash.Shared
             string trimmed = (input ?? "").Trim();
             if (string.IsNullOrEmpty(trimmed)) throw new Exception("输入内容不能为空。");
 
+            string prevSubUrl = settings.SubscriptionUrl;
+            string prevSubName = settings.SubscriptionName;
+            string prevRawConfigPath = settings.RawConfigPath;
+            string prevLastUpdatedUtc = settings.LastUpdatedUtc;
+            var prevCustomNodes = settings.CustomSingleNodes != null
+                ? new List<string>(settings.CustomSingleNodes)
+                : new List<string>();
+
+            string nextSubUrl = prevSubUrl;
+            string nextSubName = prevSubName;
+            var nextCustomNodes = new List<string>(prevCustomNodes);
+
             string rawContent = trimmed;
             if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
                 trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
             {
-                settings.SubscriptionUrl = trimmed;
-                settings.SubscriptionName = "下载代理通道 + AI双通道";
                 rawContent = DownloadSubscription(trimmed);
+                nextSubUrl = trimmed;
+                nextSubName = "下载代理通道 + AI双通道";
             }
             else if (File.Exists(trimmed))
             {
-                settings.SubscriptionName = Path.GetFileName(trimmed);
                 rawContent = File.ReadAllText(trimmed, Encoding.UTF8);
+                nextSubName = Path.GetFileName(trimmed);
             }
             else if (IsSingleNodeUri(trimmed))
             {
-                if (!settings.CustomSingleNodes.Contains(trimmed)) settings.CustomSingleNodes.Add(trimmed);
-                settings.SubscriptionName = "自定义节点 (" + settings.CustomSingleNodes.Count + ")";
-                rawContent = string.Join("\n", settings.CustomSingleNodes.ToArray());
+                if (!nextCustomNodes.Contains(trimmed)) nextCustomNodes.Add(trimmed);
+                nextSubName = "自定义节点 (" + nextCustomNodes.Count + ")";
+                rawContent = string.Join("\n", nextCustomNodes.ToArray());
             }
 
-            File.WriteAllText(AppPaths.RawSubscriptionPath, rawContent, Encoding.UTF8);
-            settings.RawConfigPath = AppPaths.RawSubscriptionPath;
-            settings.LastUpdatedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
+            bool hadOldRaw = File.Exists(AppPaths.RawSubscriptionPath);
+            string oldRawContent = hadOldRaw ? File.ReadAllText(AppPaths.RawSubscriptionPath, Encoding.UTF8) : null;
+            bool hadOldGoogle = File.Exists(AppPaths.GoogleSubPath);
+            string oldGoogleContent = hadOldGoogle ? File.ReadAllText(AppPaths.GoogleSubPath, Encoding.UTF8) : null;
 
-            bool hasSecondSubUrl = !string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl);
-            string gErr = "";
-            bool gOk = false;
-            if (hasSecondSubUrl)
+            try
             {
-                gOk = SyncGoogleLandingSubscription(settings, out gErr);
-            }
-            else
-            {
-                // Single-subscription mode: remove stale secondary subscription file so AI channel cleanly reuses main nodes
-                try { if (File.Exists(AppPaths.GoogleSubPath)) File.Delete(AppPaths.GoogleSubPath); } catch { }
-            }
-            bool hasGoogleFile = hasSecondSubUrl && File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
-            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+                settings.SubscriptionUrl = nextSubUrl;
+                settings.SubscriptionName = nextSubName;
+                settings.CustomSingleNodes = nextCustomNodes;
 
-            int nodeCount = BuildRuntimeConfig(rawContent, settings);
-            SettingsStore.Save(settings);
-            if (gOk || hasGoogleFile)
-                summary = string.Format("双通道配置已更新：下载通道 {0} 节点 + AI 代理通道 ({1})。", nodeCount, aiGroupName);
-            else if (!hasSecondSubUrl)
-                summary = string.Format("单订阅双通道已启用：共 {0} 个节点，AI 代理组 ({1}) 已自动复用全部节点并关闭链式代理防自环，可与下载通道分别锁定不同节点。", nodeCount, aiGroupName);
-            else
-                summary = string.Format("下载通道已更新 ({0} 节点)，AI 通道订阅拉取失败（{1}），已自动降级为单订阅双通道复用（防自环）。", nodeCount, string.IsNullOrEmpty(gErr) ? "网络超时" : gErr);
-            return nodeCount;
+                File.WriteAllText(AppPaths.RawSubscriptionPath, rawContent, Encoding.UTF8);
+                settings.RawConfigPath = AppPaths.RawSubscriptionPath;
+                settings.LastUpdatedUtc = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm:ss");
+
+                bool hasSecondSubUrl = !string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl);
+                string gErr = "";
+                bool gOk = false;
+                if (hasSecondSubUrl)
+                {
+                    gOk = SyncGoogleLandingSubscription(settings, out gErr);
+                }
+                else
+                {
+                    // Single-subscription mode: remove stale secondary subscription file so AI channel cleanly reuses main nodes
+                    try { if (File.Exists(AppPaths.GoogleSubPath)) File.Delete(AppPaths.GoogleSubPath); } catch { }
+                }
+                bool hasGoogleFile = hasSecondSubUrl && File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
+                string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+
+                int nodeCount = BuildRuntimeConfig(rawContent, settings);
+                SettingsStore.Save(settings);
+                if (gOk || hasGoogleFile)
+                    summary = string.Format("双通道配置已更新：下载通道 {0} 节点 + AI 代理通道 ({1})。", nodeCount, aiGroupName);
+                else if (!hasSecondSubUrl)
+                    summary = string.Format("单订阅双通道已启用：共 {0} 个节点，AI 代理组 ({1}) 已自动复用全部节点并关闭链式代理防自环，可与下载通道分别锁定不同节点。", nodeCount, aiGroupName);
+                else
+                    summary = string.Format("下载通道已更新 ({0} 节点)，AI 通道订阅拉取失败（{1}），已自动降级为单订阅双通道复用（防自环）。", nodeCount, string.IsNullOrEmpty(gErr) ? "网络超时" : gErr);
+                return nodeCount;
+            }
+            catch
+            {
+                try
+                {
+                    if (hadOldRaw)
+                        File.WriteAllText(AppPaths.RawSubscriptionPath, oldRawContent ?? "", Encoding.UTF8);
+                    else
+                        SafeDeleteFile(AppPaths.RawSubscriptionPath);
+                }
+                catch { }
+
+                try
+                {
+                    if (hadOldGoogle)
+                        File.WriteAllText(AppPaths.GoogleSubPath, oldGoogleContent ?? "", Encoding.UTF8);
+                    else
+                        SafeDeleteFile(AppPaths.GoogleSubPath);
+                }
+                catch { }
+
+                settings.SubscriptionUrl = prevSubUrl;
+                settings.SubscriptionName = prevSubName;
+                settings.RawConfigPath = prevRawConfigPath;
+                settings.LastUpdatedUtc = prevLastUpdatedUtc;
+                settings.CustomSingleNodes = prevCustomNodes;
+                throw;
+            }
+        }
+
+        public static void WriteAndValidateRuntimeConfig(string yamlContent)
+        {
+            lock (RuntimeConfigLock)
+            {
+                string runtimePath = AppPaths.RuntimeConfigPath;
+                string dataDir = AppPaths.DataDir.TrimEnd('\\', '/');
+                string candidatePath = runtimePath + ".candidate";
+                string lastGoodPath = runtimePath + ".last_good";
+                string coreExe = AppPaths.CoreExePath;
+
+                File.WriteAllText(candidatePath, yamlContent ?? "", Encoding.UTF8);
+
+                if (!File.Exists(coreExe))
+                {
+                    PromoteCandidateToTarget(candidatePath, runtimePath);
+                    return;
+                }
+
+                int exitCode = -1;
+                bool timedOut = false;
+                var outputBuf = new StringBuilder();
+                var outputLock = new object();
+
+                try
+                {
+                    var psi = new ProcessStartInfo
+                    {
+                        FileName = coreExe,
+                        Arguments = string.Format("-t -d \"{0}\" -f \"{1}\"", dataDir, candidatePath),
+                        WorkingDirectory = dataDir,
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        WindowStyle = ProcessWindowStyle.Hidden,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
+                    };
+
+                    using (var proc = new Process())
+                    {
+                        proc.StartInfo = psi;
+                        proc.OutputDataReceived += delegate(object s, DataReceivedEventArgs e)
+                        {
+                            if (!string.IsNullOrEmpty(e.Data))
+                            {
+                                lock (outputLock) { outputBuf.AppendLine(e.Data); }
+                            }
+                        };
+                        proc.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e)
+                        {
+                            if (!string.IsNullOrEmpty(e.Data))
+                            {
+                                lock (outputLock) { outputBuf.AppendLine(e.Data); }
+                            }
+                        };
+
+                        if (!proc.Start())
+                        {
+                            throw new Exception("无法启动 mihomo 内核进程");
+                        }
+                        proc.BeginOutputReadLine();
+                        proc.BeginErrorReadLine();
+
+                        if (proc.WaitForExit(6000))
+                        {
+                            proc.WaitForExit();
+                            exitCode = proc.ExitCode;
+                        }
+                        else
+                        {
+                            timedOut = true;
+                            try { proc.Kill(); } catch { }
+                            try { proc.WaitForExit(1000); } catch { }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SafeDeleteFile(candidatePath);
+                    RestoreLastGoodIfRuntimeMissing(runtimePath, lastGoodPath);
+                    throw new Exception("新订阅/配置预检未通过（已自动保留上一份可用配置，未影响当前稳连）：" + ex.Message, ex);
+                }
+
+                if (!timedOut && exitCode == 0)
+                {
+                    PromoteCandidateToTarget(candidatePath, runtimePath);
+                    try { File.Copy(runtimePath, lastGoodPath, true); } catch { }
+                    SafeDeleteFile(candidatePath);
+                    return;
+                }
+
+                SafeDeleteFile(candidatePath);
+                RestoreLastGoodIfRuntimeMissing(runtimePath, lastGoodPath);
+
+                string rawOut;
+                lock (outputLock) { rawOut = outputBuf.ToString(); }
+                string concise = timedOut
+                    ? "内核预检超时（>6秒）" + (string.IsNullOrWhiteSpace(rawOut) ? "" : "；" + ExtractConciseMihomoError(rawOut, exitCode))
+                    : ExtractConciseMihomoError(rawOut, exitCode);
+                throw new Exception("新订阅/配置预检未通过（已自动保留上一份可用配置，未影响当前稳连）：" + concise);
+            }
+        }
+
+        private static void PromoteCandidateToTarget(string candidatePath, string targetPath)
+        {
+            try
+            {
+                if (File.Exists(targetPath))
+                {
+                    File.Replace(candidatePath, targetPath, null, true);
+                }
+                else
+                {
+                    File.Move(candidatePath, targetPath);
+                }
+            }
+            catch
+            {
+                File.Copy(candidatePath, targetPath, true);
+                SafeDeleteFile(candidatePath);
+            }
+        }
+
+        private static void RestoreLastGoodIfRuntimeMissing(string runtimePath, string lastGoodPath)
+        {
+            try
+            {
+                if (!File.Exists(runtimePath) && File.Exists(lastGoodPath))
+                {
+                    File.Copy(lastGoodPath, runtimePath, true);
+                }
+            }
+            catch { }
+        }
+
+        private static void SafeDeleteFile(string path)
+        {
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        private static string ExtractConciseMihomoError(string rawOutput, int exitCode)
+        {
+            if (string.IsNullOrWhiteSpace(rawOutput))
+            {
+                return string.Format("mihomo 校验退出码 {0}", exitCode);
+            }
+
+            string cleaned = Regex.Replace(rawOutput, @"\x1B\[[0-9;]*[A-Za-z]", "");
+            string[] lines = cleaned.Replace("\r\n", "\n").Split('\n');
+            var primaryErrors = new List<string>();
+            var fallbackErrors = new List<string>();
+            string lastNonEmpty = "";
+
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (string.IsNullOrEmpty(line)) continue;
+                lastNonEmpty = line;
+
+                bool isLogError = line.IndexOf("level=error", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("level=fatal", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (isLogError)
+                {
+                    var m = Regex.Match(line, @"msg=""((?:[^""\\]|\\.)+)""");
+                    string extracted = m.Success
+                        ? m.Groups[1].Value.Replace("\\\"", "\"").Replace("\\\\", "\\").Trim()
+                        : line;
+                    if (!string.IsNullOrEmpty(extracted) && !primaryErrors.Contains(extracted))
+                    {
+                        primaryErrors.Add(extracted);
+                    }
+                }
+                else if (line.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
+                    || line.IndexOf("failed", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    if (!fallbackErrors.Contains(line)) fallbackErrors.Add(line);
+                }
+            }
+
+            string summary;
+            if (primaryErrors.Count > 0) summary = string.Join(" | ", primaryErrors.ToArray());
+            else if (fallbackErrors.Count > 0) summary = string.Join(" | ", fallbackErrors.ToArray());
+            else summary = lastNonEmpty;
+
+            if (string.IsNullOrWhiteSpace(summary)) summary = string.Format("mihomo 校验退出码 {0}", exitCode);
+            if (summary.Length > 260) summary = summary.Substring(0, 257) + "...";
+            return summary;
         }
 
         public static int EnsureBuiltInSubscription(AppSettings settings)
@@ -210,9 +454,15 @@ namespace CareyClash.Shared
             }
 
             string primaryGroup = "CareyProxy";
+            var relayCandidates = BuildRelayCandidates(settings, nodeNames);
+            bool useHighAvailRelay = settings.EnableAiChainRelay && settings.EnableHighAvailRelay
+                && HasDedicatedGoogleLandingSubscription(settings) && relayCandidates.Count > 0;
+            string relayTarget = useHighAvailRelay ? "CareyRelay" : primaryGroup;
+
             List<string> googleProxyBlocks;
             List<string> googleNodeNames;
-            ExtractGoogleLandingProxies(settings, primaryGroup, new HashSet<string>(nodeNames, StringComparer.Ordinal), out googleProxyBlocks, out googleNodeNames);
+            ExtractGoogleLandingProxies(settings, relayTarget, new HashSet<string>(nodeNames, StringComparer.Ordinal), out googleProxyBlocks, out googleNodeNames);
+            bool emitCareyRelay = useHighAvailRelay && googleNodeNames.Count > 0;
 
             var sb = new StringBuilder();
             sb.Append(BuildHeaderYaml(settings));
@@ -224,6 +474,7 @@ namespace CareyClash.Shared
             bool hasAiGroup = googleNodeNames.Count > 0 || nodeNames.Count > 0;
 
             sb.AppendLine("proxy-groups:");
+            if (emitCareyRelay) AppendCareyRelayGroup(sb, relayCandidates);
             AppendAiProxyGroup(sb, settings, primaryGroup, googleNodeNames, nodeNames);
             sb.AppendLine("  - name: CareyProxy");
             sb.AppendLine("    type: select");
@@ -242,7 +493,7 @@ namespace CareyClash.Shared
             sb.AppendLine("  - GEOIP,CN,DIRECT");
             sb.AppendLine("  - MATCH,CareyProxy");
 
-            File.WriteAllText(AppPaths.RuntimeConfigPath, sb.ToString(), Encoding.UTF8);
+            WriteAndValidateRuntimeConfig(sb.ToString());
             settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
             settings.PrimaryGroupName = primaryGroup;
             return nodeNames.Count;
@@ -411,6 +662,48 @@ namespace CareyClash.Shared
             return candidate;
         }
 
+        private static List<string> BuildRelayCandidates(AppSettings settings, List<string> mainNodeNames)
+        {
+            var candidates = new List<string>();
+            if (mainNodeNames == null || mainNodeNames.Count == 0) return candidates;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (string n in mainNodeNames)
+            {
+                if (string.IsNullOrWhiteSpace(n) || n == "DIRECT" || n == "REJECT" || NodeScorer.IsInfoNode(n)) continue;
+                if (seen.Add(n)) candidates.Add(n);
+            }
+            string pinnedTw = settings != null ? (settings.DefaultTaiwanNode ?? "") : "";
+            candidates.Sort(delegate(string a, string b)
+            {
+                int ra = GetRelayOrderRank(a, pinnedTw);
+                int rb = GetRelayOrderRank(b, pinnedTw);
+                if (ra != rb) return ra.CompareTo(rb);
+                return string.Compare(a, b, StringComparison.Ordinal);
+            });
+            if (candidates.Count > 12) candidates = candidates.GetRange(0, 12);
+            return candidates;
+        }
+
+        private static int GetRelayOrderRank(string name, string pinnedTw)
+        {
+            if (!string.IsNullOrEmpty(pinnedTw) && string.Equals(name, pinnedTw, StringComparison.Ordinal)) return -1;
+            if (NodeScorer.IsTaiwanNode(name)) return 0;
+            if (NodeScorer.IsJapanNode(name)) return 1;
+            if (NodeScorer.IsSingaporeNode(name)) return 2;
+            return 3;
+        }
+
+        private static void AppendCareyRelayGroup(StringBuilder sb, List<string> relayCandidates)
+        {
+            if (relayCandidates == null || relayCandidates.Count == 0) return;
+            sb.AppendLine("  - name: \"CareyRelay\"");
+            sb.AppendLine("    type: fallback");
+            sb.AppendLine("    url: \"http://cp.cloudflare.com/generate_204\"");
+            sb.AppendLine("    interval: 120");
+            sb.AppendLine("    proxies:");
+            foreach (string n in relayCandidates) sb.AppendLine("      - " + YamlQuote(n));
+        }
+
         private static void AppendAiProxyGroup(StringBuilder sb, AppSettings settings, string primaryGroup, List<string> googleNodeNames, List<string> fallbackMainNodes)
         {
             bool hasDedicatedAi = googleNodeNames != null && googleNodeNames.Count > 0;
@@ -450,6 +743,7 @@ namespace CareyClash.Shared
                 sb.AppendLine("      - " + YamlQuote(primaryGroup));
             else
                 sb.AppendLine("      - DIRECT");
+            sb.AppendLine("      - REJECT");
         }
 
         public static bool IsUsQuotaExhaustedThisMonth(AppSettings settings)
@@ -529,8 +823,14 @@ namespace CareyClash.Shared
             {
                 string[] aiDomains = new[]
                 {
-                    // Claude / Anthropic
+                    // Claude / Anthropic & Risk-Control / Turnstile / Billing / Telemetry Domains
                     "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
+                    "challenges.cloudflare.com", "turnstile.cloudflare.com",
+                    "statsig.anthropic.com", "statsigapi.net", "featuregates.org",
+                    "a-cdn.anthropic.com", "servd-anthropic-website.b-cdn.net",
+                    "stripe.com", "stripe.network", "js.stripe.com",
+                    "intercom.io", "intercomcdn.com", "sentry.io",
+                    "segment.io", "segment.com", "auth0.com", "gravatar.com",
                     // Google / Gemini / Antigravity / AI Studio / Cloud Code
                     "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
                     "alkalimakersuite-pa.clients6.google.com", "deepmind.com", "deepmind.google",
@@ -658,10 +958,16 @@ namespace CareyClash.Shared
 
             string primaryGroup = string.IsNullOrEmpty(detectedSelectGroup) ? "GLOBAL" : detectedSelectGroup;
 
-            // Extract Google AI landing proxies and wrap with dialer-proxy -> primaryGroup (only when secondary AI sub exists)
+            // Extract Google AI landing proxies and wrap with dialer-proxy -> CareyRelay (or primaryGroup)
+            var relayCandidates = BuildRelayCandidates(settings, mainNodeNames);
+            bool useHighAvailRelay = settings.EnableAiChainRelay && settings.EnableHighAvailRelay
+                && HasDedicatedGoogleLandingSubscription(settings) && relayCandidates.Count > 0;
+            string relayTarget = useHighAvailRelay ? "CareyRelay" : primaryGroup;
+
             List<string> googleProxyBlocks;
             List<string> googleNodeNames;
-            ExtractGoogleLandingProxies(settings, primaryGroup, existingProxyNames, out googleProxyBlocks, out googleNodeNames);
+            ExtractGoogleLandingProxies(settings, relayTarget, existingProxyNames, out googleProxyBlocks, out googleNodeNames);
+            bool emitCareyRelay = useHighAvailRelay && googleNodeNames.Count > 0;
             string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
             bool hasAiGroup = googleNodeNames.Count > 0 || mainNodeNames.Count > 0;
             string aiGroup = hasAiGroup ? aiGroupName : primaryGroup;
@@ -755,6 +1061,7 @@ namespace CareyClash.Shared
                 }
                 else if (!injectedAiGroup && t.Equals("proxy-groups:", StringComparison.OrdinalIgnoreCase) && hasAiGroup)
                 {
+                    if (emitCareyRelay) AppendCareyRelayGroup(keptBody, relayCandidates);
                     AppendAiProxyGroup(keptBody, settings, primaryGroup, googleNodeNames, mainNodeNames);
                     injectedAiGroup = true;
                 }
@@ -765,7 +1072,7 @@ namespace CareyClash.Shared
             }
 
             string finalYaml = BuildHeaderYaml(settings) + keptBody.ToString();
-            File.WriteAllText(AppPaths.RuntimeConfigPath, finalYaml, Encoding.UTF8);
+            WriteAndValidateRuntimeConfig(finalYaml);
             settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
             settings.PrimaryGroupName = primaryGroup;
             return proxyCount;
@@ -859,7 +1166,7 @@ namespace CareyClash.Shared
         private static string BuildHeaderYaml(AppSettings settings)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("# Generated by CareyClash v3 - Dual-Channel (Airport + Google AI Landing)");
+            sb.AppendLine("# Generated by CareyClash v1.02 - Zero-Leak Dual-Channel (Airport + CareyRelay + Google AI Landing)");
             sb.AppendLine("mixed-port: " + settings.MixedPort);
             sb.AppendLine("allow-lan: " + (settings.AllowLan ? "true" : "false"));
             sb.AppendLine("bind-address: " + (settings.AllowLan ? "\"*\"" : "127.0.0.1"));
@@ -879,6 +1186,7 @@ namespace CareyClash.Shared
             sb.AppendLine("  enable: true");
             sb.AppendLine("  ipv6: false");
             sb.AppendLine("  listen: 127.0.0.1:1053");
+            sb.AppendLine("  respect-rules: true");
             sb.AppendLine("  enhanced-mode: fake-ip");
             sb.AppendLine("  fake-ip-range: 198.18.0.1/16");
             sb.AppendLine("  fake-ip-filter:");
@@ -890,11 +1198,31 @@ namespace CareyClash.Shared
             sb.AppendLine("  default-nameserver:");
             sb.AppendLine("    - 223.5.5.5");
             sb.AppendLine("    - 119.29.29.29");
-            sb.AppendLine("  nameserver:");
+            sb.AppendLine("  proxy-server-nameserver:");
             sb.AppendLine("    - https://doh.pub/dns-query");
             sb.AppendLine("    - https://dns.alidns.com/dns-query");
+            sb.AppendLine("  direct-nameserver:");
+            sb.AppendLine("    - https://doh.pub/dns-query");
+            sb.AppendLine("    - https://dns.alidns.com/dns-query");
+            sb.AppendLine("  nameserver:");
+            sb.AppendLine("    - https://1.1.1.1/dns-query");
+            sb.AppendLine("    - https://dns.google/dns-query");
+            sb.AppendLine("  nameserver-policy:");
+            string[] cnDnsPolicyDomains = new[]
+            {
+                "+.cn", "+.baidu.com", "+.qq.com", "+.weixin.qq.com", "+.wechat.com",
+                "+.taobao.com", "+.tmall.com", "+.aliyun.com", "+.aliyuncs.com",
+                "+.jd.com", "+.bilibili.com", "+.zhihu.com", "+.douyin.com",
+                "+.bytedance.com", "+.feishu.cn", "+.dingtalk.com", "+.163.com",
+                "+.xiaomi.com", "+.mi.com", "+.huawei.com", "+.meituan.com"
+            };
+            foreach (string dom in cnDnsPolicyDomains)
+            {
+                sb.AppendLine("    \"" + dom + "\": [\"https://doh.pub/dns-query\", \"https://dns.alidns.com/dns-query\"]");
+            }
             sb.AppendLine("tun:");
             sb.AppendLine("  enable: " + (settings.TunEnabled ? "true" : "false"));
+            sb.AppendLine("  device: CareyClashTUN");
             sb.AppendLine("  stack: mixed");
             sb.AppendLine("  auto-route: true");
             sb.AppendLine("  auto-detect-interface: true");

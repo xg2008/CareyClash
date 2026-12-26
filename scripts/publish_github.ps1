@@ -3,7 +3,7 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 $RepoName = "xg2008/CareyClash"
-$VersionTag = "v1.01"
+$VersionTag = "v1.02"
 $GitHost = "github.com"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -108,7 +108,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Upload built EXE installer to GitHub Release if present and gh CLI is available
-$exePath = Join-Path $RootDir "release\CareyClash_OpenSource_v1.01_Setup.exe"
+$exePath = Join-Path $RootDir "release\CareyClash_OpenSource_v1.02_Setup.exe"
 if ((Test-Path $exePath) -and (Get-Command gh -ErrorAction SilentlyContinue)) {
     Write-Host "[3/3] Publishing GitHub Release $VersionTag with installer EXE ..." -ForegroundColor Yellow
     cmd /c "gh release view $VersionTag --repo $RepoName >nul 2>&1"

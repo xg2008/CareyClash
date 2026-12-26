@@ -52,9 +52,9 @@ if ($Action -eq "install") {
         Start-Sleep -Seconds 1
     }
 
-    & sc.exe create $ServiceName binPath= "`"$ServiceExe`"" start= auto DisplayName= "`"$DisplayName`"" | Out-Null
-    & sc.exe description $ServiceName "CareyClash Core Daemon: manages Mihomo core, Wintun TUN mode, and wake-from-sleep auto-healing." | Out-Null
-    & sc.exe failure $ServiceName reset= 86400 actions= restart/3000/restart/5000/restart/10000 | Out-Null
+    & sc.exe create $ServiceName binPath= "`"$ServiceExe`"" start= auto depend= Tcpip/NlaSvc DisplayName= "`"$DisplayName`"" | Out-Null
+    & sc.exe description $ServiceName "CareyClash Core Daemon: manages Mihomo core, Wintun TUN mode, sovereignty guard, and wake-from-sleep auto-healing." | Out-Null
+    & sc.exe failure $ServiceName reset= 86400 actions= restart/1000/restart/2000/restart/5000 | Out-Null
 
     $dataDir = Join-Path $RootDir "data"
     if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir -Force | Out-Null }

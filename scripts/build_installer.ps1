@@ -1,9 +1,13 @@
+param(
+    [switch]$NoDesktopCopy
+)
+
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 $Edition = "OpenSource"
-$Version = "v1.01"
+$Version = "v1.02"
 $SetupName = "CareyClash_${Edition}_${Version}_Setup.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -82,7 +86,7 @@ if (-not (Test-Path $coreExe)) {
 }
 Copy-Item $coreExe (Join-Path $stageDir "core\mihomo.exe") -Force
 
-foreach ($sc in @("install_service.ps1", "optimize_network.ps1", "disable_browser_doh.ps1", "download_core.ps1")) {
+foreach ($sc in @("install_service.ps1", "optimize_network.ps1", "disable_browser_doh.ps1", "download_core.ps1", "killswitch_fw.ps1", "disable_ipv6.ps1")) {
     $srcSc = Join-Path $RootDir "scripts\$sc"
     if (Test-Path $srcSc) { Copy-Item $srcSc (Join-Path $stageDir "scripts\$sc") -Force }
 }
@@ -133,13 +137,14 @@ if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] Failed to compile Setup EXE" -For
 Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
 
-# 4. Copy to Desktop for instant access
-$desktopOut = Join-Path (Split-Path -Parent $RootDir) $SetupName
-Copy-Item $outExe $desktopOut -Force
-
+# 4. Copy to Desktop for instant access (unless -NoDesktopCopy is passed)
 $sizeMb = [Math]::Round((Get-Item $outExe).Length / 1MB, 2)
 Write-Host ""
 Write-Host "[4/4] DONE! Single-file Apple-style installer built ($sizeMb MB):" -ForegroundColor Green
 Write-Host "  - $outExe" -ForegroundColor Cyan
-Write-Host "  - $desktopOut" -ForegroundColor Cyan
+if (-not $NoDesktopCopy) {
+    $desktopOut = Join-Path (Split-Path -Parent $RootDir) $SetupName
+    Copy-Item $outExe $desktopOut -Force
+    Write-Host "  - $desktopOut" -ForegroundColor Cyan
+}
 exit 0

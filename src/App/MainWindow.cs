@@ -69,6 +69,11 @@ namespace CareyClash.App
         private TextBlock _txtHeroNode;
         private Border _conflictStatusBar;
         private TextBlock _txtConflictBarMsg;
+        private Border _aiDriftAlertBar;
+        private TextBlock _txtAiDriftMsg;
+        private Border _btnHomeAiIpLock;
+        private TextBlock _txtHomeAiIpLock;
+        private string _lastKnownAiIp = "--";
         private TextBlock _txtHomeAiNode;
         private TextBlock _txtHomeAiIp;
         private TextBlock _txtHomeAiDelay;
@@ -130,6 +135,11 @@ namespace CareyClash.App
         private ToggleButton _tglBlockQuic;
         private ToggleButton _tglAutoStart;
         private ToggleButton _tglAllowLan;
+        private ToggleButton _tglServerMode;
+        private ToggleButton _tglHighAvailRelay;
+        private ToggleButton _tglKillSwitch;
+        private ToggleButton _tglSovereigntyGuard;
+        private TextBlock _txtAiGuardSettingBadge;
         private bool _suppressToggleEvents = false;
 
         // Bottom 4-tab bar
@@ -775,21 +785,95 @@ namespace CareyClash.App
             _conflictStatusBar.Child = conflictGrid;
             heroStack.Children.Add(_conflictStatusBar);
 
+            // Red AI Exit IP Drift Circuit-Breaker Alert Bar (shown when CareyAI is tripped to REJECT)
+            _aiDriftAlertBar = new Border
+            {
+                Visibility = Visibility.Collapsed,
+                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(72, 244, 63, 94) : WpfColor.FromRgb(255, 241, 242)),
+                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(165, 244, 63, 94)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(10, 7, 10, 7),
+                Margin = new Thickness(0, 0, 0, 6)
+            };
+            var driftStack = new StackPanel();
+            var driftTop = new Grid();
+            driftTop.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            driftTop.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var redDot = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(ColRose), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            _txtAiDriftMsg = new TextBlock
+            {
+                Text = "检测到 AI 出口 IP 漂移，已自动熔断为 REJECT",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(253, 164, 175) : WpfColor.FromRgb(190, 18, 60)),
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(redDot, 0);
+            Grid.SetColumn(_txtAiDriftMsg, 1);
+            driftTop.Children.Add(redDot);
+            driftTop.Children.Add(_txtAiDriftMsg);
+            driftStack.Children.Add(driftTop);
+
+            var driftBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 6, 0, 0) };
+            var btnRetryOrig = new Border
+            {
+                Background = new SolidColorBrush(ColRose),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 3, 8, 3),
+                Margin = new Thickness(0, 0, 6, 0),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock { Text = "切回原节点重试", FontSize = 10.5, FontWeight = FontWeights.Bold, Foreground = WpfBrushes.White }
+            };
+            btnRetryOrig.MouseLeftButtonUp += delegate { OnResetAiDriftClicked(false); };
+            var btnTrustNew = new Border
+            {
+                Background = new SolidColorBrush(_isDark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(255, 255, 255)),
+                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(140, 244, 63, 94)),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(8, 3, 8, 3),
+                Cursor = Cursors.Hand,
+                Child = new TextBlock { Text = "信任新 IP 并恢复", FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(253, 164, 175) : ColRose) }
+            };
+            btnTrustNew.MouseLeftButtonUp += delegate { OnResetAiDriftClicked(true); };
+            driftBtns.Children.Add(btnRetryOrig);
+            driftBtns.Children.Add(btnTrustNew);
+            driftStack.Children.Add(driftBtns);
+            _aiDriftAlertBar.Child = driftStack;
+            heroStack.Children.Add(_aiDriftAlertBar);
+
             // Two Spacious Apple-Style Channel Cards: AI Channel + Download Channel (with Subscription Tag, Exit IP & Live Delay)
             WpfColor aiAccent = _isDark ? WpfColor.FromRgb(165, 180, 252) : WpfColor.FromRgb(79, 70, 229);
             WpfColor dlAccent = _isDark ? WpfColor.FromRgb(52, 211, 153) : ColTeal;
 
+            _txtHomeAiIpLock = new TextBlock { Text = "🔓 IP锁", FontSize = 10.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub) };
+            _btnHomeAiIpLock = new Border
+            {
+                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
+                CornerRadius = new CornerRadius(9),
+                Padding = new Thickness(7, 3, 7, 3),
+                Margin = new Thickness(0, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Cursor = Cursors.Hand,
+                ToolTip = "一键锁定/解锁当前 AI 纯净出口 IP（漂移时自动熔断为 REJECT）",
+                Child = _txtHomeAiIpLock
+            };
+            _btnHomeAiIpLock.MouseLeftButtonUp += delegate { ToggleAiIpGuardQuick(); };
+            UpdateAiIpLockVisuals();
+
             _txtHomeAiNode = new TextBlock { Text = "未连接", FontSize = 12.2, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0) };
             _txtHomeAiIp = new TextBlock { Text = "IP：--", FontSize = 11, FontFamily = new System.Windows.Media.FontFamily("Consolas, Segoe UI"), Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
             _txtHomeAiDelay = new TextBlock { Text = "延迟 --", FontSize = 10.8, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
-            var aiChannelCard = CreateExpandedChannelCard("AI节点", "AI代理通道", aiAccent, _txtHomeAiNode, _txtHomeAiIp, _txtHomeAiDelay, delegate { SwitchTab(1); SwitchNodeSubTab(0); });
+            var aiChannelCard = CreateExpandedChannelCard("AI节点", "AI代理通道", aiAccent, _txtHomeAiNode, _txtHomeAiIp, _txtHomeAiDelay, delegate { SwitchTab(1); SwitchNodeSubTab(0); }, _btnHomeAiIpLock);
             aiChannelCard.Margin = new Thickness(0, 4, 0, 6);
             heroStack.Children.Add(aiChannelCard);
 
             _txtHomeDlNode = new TextBlock { Text = "未连接", FontSize = 12.2, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0) };
             _txtHomeDlIp = new TextBlock { Text = "IP：--", FontSize = 11, FontFamily = new System.Windows.Media.FontFamily("Consolas, Segoe UI"), Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
             _txtHomeDlDelay = new TextBlock { Text = "延迟 --", FontSize = 10.8, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center };
-            var dlChannelCard = CreateExpandedChannelCard("下载节点", "下载代理通道", dlAccent, _txtHomeDlNode, _txtHomeDlIp, _txtHomeDlDelay, delegate { SwitchTab(1); SwitchNodeSubTab(1); });
+            var dlChannelCard = CreateExpandedChannelCard("下载节点", "下载代理通道", dlAccent, _txtHomeDlNode, _txtHomeDlIp, _txtHomeDlDelay, delegate { SwitchTab(1); SwitchNodeSubTab(1); }, null);
             dlChannelCard.Margin = new Thickness(0, 0, 0, 7);
             heroStack.Children.Add(dlChannelCard);
 
@@ -883,7 +967,7 @@ namespace CareyClash.App
             return card;
         }
 
-        private static Border CreateExpandedChannelCard(string roleLabel, string subBadge, WpfColor accent, TextBlock nodeText, TextBlock ipText, TextBlock delayText, Action onSwap)
+        private static Border CreateExpandedChannelCard(string roleLabel, string subBadge, WpfColor accent, TextBlock nodeText, TextBlock ipText, TextBlock delayText, Action onSwap, UIElement extraRightBtn)
         {
             var card = new Border
             {
@@ -921,12 +1005,16 @@ namespace CareyClash.App
             };
             btnSwap.MouseLeftButtonUp += delegate { onSwap(); };
 
+            var rightOps = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            if (extraRightBtn != null) rightOps.Children.Add(extraRightBtn);
+            rightOps.Children.Add(btnSwap);
+
             Grid.SetColumn(rolePill, 0);
             Grid.SetColumn(nodeText, 1);
-            Grid.SetColumn(btnSwap, 2);
+            Grid.SetColumn(rightOps, 2);
             topRow.Children.Add(rolePill);
             topRow.Children.Add(nodeText);
-            topRow.Children.Add(btnSwap);
+            topRow.Children.Add(rightOps);
             stack.Children.Add(topRow);
 
             var botRow = new Grid();
@@ -976,7 +1064,7 @@ namespace CareyClash.App
             {
                 RulesDialog.Show(_settings, _isDark, delegate
                 {
-                    if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                    if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
                 });
             }
             finally { _modalOpen = false; }
@@ -1158,7 +1246,7 @@ namespace CareyClash.App
             _auditBanner.Child = bStack;
             stack.Children.Add(_auditBanner);
 
-            stack.Children.Add(CreateGroupHeader("Claude 完美使用 · 8 项核心质检（行内可直接修复）"));
+            stack.Children.Add(CreateGroupHeader("Claude 极严零泄露 · 10 项核心质检（行内可直接修复）"));
 
             var card = CreateIosGroupCard();
             _auditItemsStack = new StackPanel();
@@ -1246,6 +1334,14 @@ namespace CareyClash.App
             });
             genStack.Children.Add(CreateBaseSettingRow("▶", WpfColor.FromRgb(50, 173, 230), "开机静默自启到托盘", _tglAutoStart, true));
 
+            _tglServerMode = CreateIosToggle(_settings.ServerAlwaysOnMode, delegate(bool v)
+            {
+                _settings.ServerAlwaysOnMode = v; SettingsStore.Save(_settings);
+                if (v) RunPowerShellScript("optimize_network.ps1", "-Action apply-server", "已开启 Windows 7×24 永不休眠服务器模式（关闭网卡节能、禁止休眠与硬盘停转，已自动备份原设置）。");
+                else RunPowerShellScript("optimize_network.ps1", "-Action restore", "已关闭服务器模式并还原原电源与网卡节能设置。");
+            });
+            genStack.Children.Add(CreateBaseSettingRow("🖥", WpfColor.FromRgb(99, 102, 241), "Windows 7×24 永不休眠服务器模式", _tglServerMode, true));
+
             genStack.Children.Add(CreateActionRow("🔋", WpfColor.FromRgb(16, 185, 129), "一键关闭网卡节能断网",
                 new TextBlock { Text = "优化 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
                 delegate { RunPowerShellScript("optimize_network.ps1", "-Action apply", "已关闭物理网卡节能断网（已自动备份）。"); }, true));
@@ -1301,31 +1397,38 @@ namespace CareyClash.App
             modStack.Children.Add(CreateBaseSettingRow("🔗", WpfColor.FromRgb(99, 102, 241), "AI 链式代理（下载通道中转 → AI 通道落地）", CreateIosToggle(_settings.EnableAiChainRelay, delegate(bool v)
             {
                 _settings.EnableAiChainRelay = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), true));
+
+            _tglHighAvailRelay = CreateIosToggle(_settings.EnableHighAvailRelay, delegate(bool v)
+            {
+                _settings.EnableHighAvailRelay = v; SettingsStore.Save(_settings);
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+            });
+            modStack.Children.Add(CreateBaseSettingRow("♻", WpfColor.FromRgb(14, 165, 233), "CareyRelay 自动高可用中转（IP 永不变）", _tglHighAvailRelay, true));
 
             modStack.Children.Add(CreateBaseSettingRow("🤖", WpfColor.FromRgb(16, 185, 129), "AI 工具走 AI 代理通道", CreateIosToggle(_settings.ModuleAiGoogle, delegate(bool v)
             {
                 _settings.ModuleAiGoogle = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "视频与大流量下载走下载代理通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
             {
                 _settings.ModuleVideoAirport = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🇨🇳", WpfColor.FromRgb(0, 122, 255), "中国网站高速直连（不扣流量）", CreateIosToggle(_settings.ModuleCnDirect, delegate(bool v)
             {
                 _settings.ModuleCnDirect = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🛡", WpfColor.FromRgb(244, 63, 94), "广告与系统遥测拦截模块", CreateIosToggle(_settings.ModulePrivacyBlock, delegate(bool v)
             {
                 _settings.ModulePrivacyBlock = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), false));
 
             // Group 4: Core & Anti-Leak Protection
@@ -1362,6 +1465,14 @@ namespace CareyClash.App
             });
             coreStack.Children.Add(CreateBaseSettingRow("🚫", WpfColor.FromRgb(100, 116, 139), "自动关闭系统代理（防与TUN冲突）", _tglDisableSysProxy, true));
 
+            _tglSovereigntyGuard = CreateIosToggle(_settings.SovereigntyGuardEnabled, delegate(bool v)
+            {
+                _settings.SovereigntyGuardEnabled = v; SettingsStore.Save(_settings);
+            });
+            var sovereigntyRow = CreateBaseSettingRow("👑", WpfColor.FromRgb(234, 88, 12), "主权最高优先级防抢占（防 Nano/FlClash 抢内核，断开即放行）", _tglSovereigntyGuard, true);
+            sovereigntyRow.ToolTip = "开启后服务每 5 秒锁定 CareyClashTUN 最高路由优先级、反劫持系统代理并自动抢回冲突内核；点击断开后立即停止干预。";
+            coreStack.Children.Add(sovereigntyRow);
+
             _tglAutoHeal = CreateIosToggle(_settings.AutoHealEnabled, delegate(bool v)
             {
                 _settings.AutoHealEnabled = v; SettingsStore.Save(_settings);
@@ -1371,14 +1482,39 @@ namespace CareyClash.App
             _tglBlockQuic = CreateIosToggle(_settings.BlockQuic, delegate(bool v)
             {
                 _settings.BlockQuic = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             });
             coreStack.Children.Add(CreateBaseSettingRow("🚀", WpfColor.FromRgb(255, 45, 85), "屏蔽 QUIC (防机场 UDP 断流)", _tglBlockQuic, true));
+
+            _tglKillSwitch = CreateIosToggle(_settings.KillSwitchEnabled, delegate(bool v)
+            {
+                OnKillSwitchToggleChanged(v);
+            });
+            coreStack.Children.Add(CreateBaseSettingRow("🧱", WpfColor.FromRgb(225, 29, 72), "Windows 防火墙极严断网锁 (Kill-Switch)", _tglKillSwitch, true));
+
+            _txtAiGuardSettingBadge = new TextBlock
+            {
+                Text = (_settings.AiIpGuardEnabled && !string.IsNullOrWhiteSpace(_settings.LockedAiExitIp)) ? ("已锁 " + _settings.LockedAiExitIp + " ›") : "未开启 ›",
+                FontSize = 11.5,
+                Foreground = new SolidColorBrush((_settings.AiIpGuardEnabled && !string.IsNullOrWhiteSpace(_settings.LockedAiExitIp)) ? ColEmerald : ColTextSub),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            coreStack.Children.Add(CreateActionRow("🔐", WpfColor.FromRgb(79, 70, 229), "AI 出口 IP 漂移熔断锁 (IP Guard)", _txtAiGuardSettingBadge, delegate
+            {
+                ToggleAiIpGuardQuick();
+            }, true));
+
+            coreStack.Children.Add(CreateActionRow("🌐", WpfColor.FromRgb(245, 158, 11), "一键关闭物理网卡 IPv6（防旁路泄露）",
+                new TextBlock { Text = "执行 ›", FontSize = 12, Foreground = new SolidColorBrush(ColIosBlue), VerticalAlignment = VerticalAlignment.Center },
+                delegate
+                {
+                    RunPowerShellScript("disable_ipv6.ps1", "-Action disable", "已关闭全部物理网卡 IPv6（Tailscale/TUN 虚拟网卡不受影响，已自动备份）。");
+                }, true));
 
             _tglAllowLan = CreateIosToggle(_settings.AllowLan, delegate(bool v)
             {
                 _settings.AllowLan = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             });
             coreStack.Children.Add(CreateBaseSettingRow("📡", WpfColor.FromRgb(142, 142, 147), "局域网共享代理（默认关更安全）", _tglAllowLan, true));
 
@@ -1865,21 +2001,24 @@ namespace CareyClash.App
         {
             _auditItemsStack.Children.Clear();
             int passed = 0;
-            int total = 8;
+            int total = 10;
 
             bool ok1 = r.ClaudeReachable && r.RegionAllowedForClaude;
+            bool ok2 = r.NodeLocked && r.AiIpGuardSafe;
             if (ok1) passed++;
-            if (r.NodeLocked) passed++;
+            if (ok2) passed++;
             if (r.TunOn) passed++;
             if (r.StrictRouteOn) passed++;
             if (r.SystemProxyOff) passed++;
             if (r.BlockQuicOn) passed++;
             if (r.ServiceRunning) passed++;
             if (r.BrowserDohSafe) passed++;
+            if (r.Ipv6DisabledSafe) passed++;
+            if (r.KillSwitchActive) passed++;
 
             if (passed == total)
             {
-                _txtAuditSummary.Text = string.Format("完美通过 ({0}/{1}) · 可安心使用 Claude", passed, total);
+                _txtAuditSummary.Text = string.Format("极严满分通过 ({0}/{1}) · 零泄露安心用 Claude", passed, total);
                 _txtAuditSummary.Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(52, 211, 153) : ColTeal);
                 if (_auditBanner != null)
                 {
@@ -1891,7 +2030,7 @@ namespace CareyClash.App
             }
             else
             {
-                _txtAuditSummary.Text = string.Format("发现 {0} 项待优化 ({1}/{2})", total - passed, passed, total);
+                _txtAuditSummary.Text = string.Format("发现 {0} 项待加固 ({1}/{2})", total - passed, passed, total);
                 _txtAuditSummary.Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(251, 191, 36) : ColAmber);
                 if (_auditBanner != null)
                 {
@@ -1908,8 +2047,13 @@ namespace CareyClash.App
             string regionText = ok1 ? ("通过 (" + r.ExitRegion + " · " + r.ClaudeLatencyMs + "ms)") : ("异常 (" + r.ExitRegion + " 建议切换AI节点)");
             _auditItemsStack.Children.Add(CreateAuditActionRow("Claude 官网与出口地区", regionText, ok1, "设为首选", delegate { SelectBestTaiwanNode(); }, true));
 
-            // 2. Fixed Node Lock
-            _auditItemsStack.Children.Add(CreateAuditActionRow("固定节点防 IP 漂移", r.NodeLocked ? ("已锁定 · " + r.CurrentNodeName) : "未锁定固定节点", r.NodeLocked, "去锁定", delegate { SwitchTab(1); }, true));
+            // 2. Fixed Node Lock + AI IP Guard (Combined)
+            string item2Desc = ok2
+                ? ("已锁定 " + r.CurrentNodeName + " · " + r.AiIpGuardSummary)
+                : (r.NodeLocked ? ("节点已固定 · " + r.AiIpGuardSummary) : ("未锁定固定节点 · " + r.AiIpGuardSummary));
+            string item2Btn = r.NodeLocked ? "锁定当前IP" : "去锁定";
+            Action item2Act = r.NodeLocked ? (Action)(delegate { ToggleAiIpGuardQuick(); }) : (Action)(delegate { SwitchTab(1); });
+            _auditItemsStack.Children.Add(CreateAuditActionRow("固定节点 & AI IP 漂移熔断锁", item2Desc, ok2, item2Btn, item2Act, true));
 
             // 3. TUN Mode inline switch
             _auditItemsStack.Children.Add(CreateAuditToggleRow("TUN 虚拟网卡（桌面端/CLI 全接管）", r.TunOn, delegate(bool v)
@@ -1933,11 +2077,11 @@ namespace CareyClash.App
                 RunClaudeAuditAsync();
             }, true));
 
-            // 6. QUIC Block inline switch
+            // 6. QUIC Block inline switch (HotReload)
             _auditItemsStack.Children.Add(CreateAuditToggleRow("屏蔽 QUIC (防机场 UDP 断流)", r.BlockQuicOn, delegate(bool v)
             {
                 _settings.BlockQuic = v; SettingsStore.Save(_settings); SyncSettingsToggles();
-                RunBackground(delegate { _client.RestartCore(_settings); Thread.Sleep(700); InvokeUi(RunClaudeAuditAsync); });
+                RunBackground(delegate { _client.HotReloadConfig(_settings); Thread.Sleep(500); InvokeUi(RunClaudeAuditAsync); });
             }, true));
 
             // 7. Background Service
@@ -1951,6 +2095,18 @@ namespace CareyClash.App
             {
                 RunPowerShellScript("disable_browser_doh.ps1", "-Action disable", "已通过官方策略自动关闭全部浏览器安全 DNS！重启已打开的浏览器窗口后立即生效。");
                 RunClaudeAuditAsync();
+            }, true));
+
+            // 9. Disable Physical Adapter IPv6 (Prevent Bypass Leaks)
+            _auditItemsStack.Children.Add(CreateAuditActionRow("关闭物理网卡 IPv6（防旁路泄露）", r.Ipv6Summary, r.Ipv6DisabledSafe, "一键关闭", delegate
+            {
+                RunPowerShellScript("disable_ipv6.ps1", "-Action disable", "已关闭全部物理网卡 IPv6（已自动备份，Tailscale/TUN 不受影响）。");
+            }, true));
+
+            // 10. Windows Firewall Ultra-Strict Kill-Switch
+            _auditItemsStack.Children.Add(CreateAuditActionRow("Windows 防火墙极严断网锁 (Kill-Switch)", r.KillSwitchSummary, r.KillSwitchActive, "一键开启", delegate
+            {
+                EnableKillSwitchFromAudit();
             }, false));
         }
 
@@ -2005,12 +2161,172 @@ namespace CareyClash.App
             _suppressToggleEvents = true;
             try
             {
-                _tglTun.IsChecked = _settings.TunEnabled;
-                _tglStrictRoute.IsChecked = _settings.StrictRoute;
-                _tglDisableSysProxy.IsChecked = _settings.DisableSystemProxy;
-                _tglBlockQuic.IsChecked = _settings.BlockQuic;
+                if (_tglTun != null) _tglTun.IsChecked = _settings.TunEnabled;
+                if (_tglStrictRoute != null) _tglStrictRoute.IsChecked = _settings.StrictRoute;
+                if (_tglDisableSysProxy != null) _tglDisableSysProxy.IsChecked = _settings.DisableSystemProxy;
+                if (_tglBlockQuic != null) _tglBlockQuic.IsChecked = _settings.BlockQuic;
+                if (_tglKillSwitch != null) _tglKillSwitch.IsChecked = _settings.KillSwitchEnabled;
+                if (_tglServerMode != null) _tglServerMode.IsChecked = _settings.ServerAlwaysOnMode;
+                if (_tglHighAvailRelay != null) _tglHighAvailRelay.IsChecked = _settings.EnableHighAvailRelay;
+                if (_tglSovereigntyGuard != null) _tglSovereigntyGuard.IsChecked = _settings.SovereigntyGuardEnabled;
             }
             finally { _suppressToggleEvents = false; }
+        }
+
+        private void UpdateAiIpLockVisuals()
+        {
+            bool locked = _settings.AiIpGuardEnabled && !string.IsNullOrWhiteSpace(_settings.LockedAiExitIp);
+            if (_txtHomeAiIpLock != null && _btnHomeAiIpLock != null)
+            {
+                _txtHomeAiIpLock.Text = locked ? "🔒 IP锁" : "🔓 IP锁";
+                _txtHomeAiIpLock.Foreground = new SolidColorBrush(locked ? ColEmerald : ColTextSub);
+                _btnHomeAiIpLock.Background = new SolidColorBrush(locked
+                    ? WpfColor.FromArgb(_isDark ? (byte)52 : (byte)28, 16, 185, 129)
+                    : (_isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)));
+                _btnHomeAiIpLock.ToolTip = locked
+                    ? ("已锁定 AI 出口 IP：" + _settings.LockedAiExitIp + "（点击解锁）")
+                    : "一键锁定当前 AI 纯净出口 IP（发生漂移自动熔断为 REJECT）";
+            }
+            if (_txtAiGuardSettingBadge != null)
+            {
+                _txtAiGuardSettingBadge.Text = locked ? ("已锁 " + _settings.LockedAiExitIp + " ›") : "未开启 ›";
+                _txtAiGuardSettingBadge.Foreground = new SolidColorBrush(locked ? ColEmerald : ColTextSub);
+            }
+        }
+
+        private void ToggleAiIpGuardQuick()
+        {
+            if (_settings.AiIpGuardEnabled)
+            {
+                _settings.AiIpGuardEnabled = false;
+                _settings.LockedAiExitIp = "";
+                SettingsStore.Save(_settings);
+                UpdateAiIpLockVisuals();
+                ShowModalInfo("已解除 AI 出口 IP 漂移熔断锁。");
+                if (_activeTab == 2) RunClaudeAuditAsync();
+                return;
+            }
+
+            if (!_status.CoreRunning)
+            {
+                ShowModalInfo("请先连接代理核心后再锁定当前 AI 出口 IP。");
+                return;
+            }
+
+            string candidateIp = "";
+            if (_status != null && !string.IsNullOrEmpty(_status.AiExitIp) && _status.AiExitIp != "--") candidateIp = _status.AiExitIp.Trim();
+            else if (!string.IsNullOrEmpty(_lastKnownAiIp) && _lastKnownAiIp != "--") candidateIp = _lastKnownAiIp.Trim();
+
+            if (!string.IsNullOrEmpty(candidateIp))
+            {
+                _settings.AiIpGuardEnabled = true;
+                _settings.LockedAiExitIp = candidateIp;
+                SettingsStore.Save(_settings);
+                UpdateAiIpLockVisuals();
+                ShowModalInfo("已锁定当前 AI 纯净出口 IP：" + candidateIp + "\n如后续检测到 IP 漂移，后台将立即把 CareyAI 熔断为 REJECT 保护账号安全。");
+                if (_activeTab == 2) RunClaudeAuditAsync();
+                return;
+            }
+
+            if (_txtHomeAiIpLock != null) _txtHomeAiIpLock.Text = "🔒 探测中";
+            RunBackground(delegate
+            {
+                string aiIp, dlIp;
+                _client.FetchDualChannelIps(_settings, out aiIp, out dlIp);
+                InvokeUi(delegate
+                {
+                    if (!string.IsNullOrEmpty(aiIp) && aiIp != "--")
+                    {
+                        _lastKnownAiIp = aiIp;
+                        _settings.AiIpGuardEnabled = true;
+                        _settings.LockedAiExitIp = aiIp;
+                        SettingsStore.Save(_settings);
+                        UpdateAiIpLockVisuals();
+                        ShowModalInfo("已锁定当前 AI 纯净出口 IP：" + aiIp + "\n如后续检测到 IP 漂移，后台将立即把 CareyAI 熔断为 REJECT 保护账号安全。");
+                        if (_activeTab == 2) RunClaudeAuditAsync();
+                    }
+                    else
+                    {
+                        UpdateAiIpLockVisuals();
+                        ShowModalInfo("未能探测到当前 AI 出口 IP，请确认 AI 通道已正常连通后重试。");
+                    }
+                });
+            });
+        }
+
+        private void OnResetAiDriftClicked(bool trustNewIp)
+        {
+            RunBackground(delegate
+            {
+                try
+                {
+                    string lip = _client.ResetAiIpGuard(_settings, trustNewIp);
+                    _settings = SettingsStore.Load();
+                    InvokeUi(delegate
+                    {
+                        UpdateAiIpLockVisuals();
+                        _lastIpFetchKey = "";
+                        ShowModalInfo(trustNewIp
+                            ? ("已信任新出口 IP（" + (string.IsNullOrEmpty(lip) ? "已更新" : lip) + "）并恢复 CareyAI 通道。")
+                            : "已切回原 AI 落地节点并清空连接池，正在重新检测出口 IP。");
+                    });
+                    RefreshStateAsync();
+                }
+                catch (Exception ex)
+                {
+                    InvokeUi(delegate { ShowModalInfo("恢复失败：" + ex.Message); });
+                }
+            });
+        }
+
+        private void OnKillSwitchToggleChanged(bool enable)
+        {
+            if (enable)
+            {
+                _modalOpen = true;
+                bool ok = false;
+                try
+                {
+                    ok = ModalTheme.ShowAppleConfirm(
+                        "开启极严防火墙断网锁 (Kill-Switch)",
+                        "开启后 Windows 防火墙将默认阻断所有非代理出站流量并拦截公网 IPv6，仅放行 Mihomo、CareyClash 服务、局域网、DHCP 与 Tailscale。确认开启？",
+                        _isDark, "确认开启", "取消");
+                }
+                finally { _modalOpen = false; }
+                if (!ok)
+                {
+                    SyncSettingsToggles();
+                    return;
+                }
+                _settings.KillSwitchEnabled = true;
+                SettingsStore.Save(_settings);
+                RunPowerShellScript("killswitch_fw.ps1", "-Action enable", "已开启 Windows 防火墙极严断网锁 (Kill-Switch)！已备份原防火墙策略，随时可一键关闭恢复。");
+            }
+            else
+            {
+                _settings.KillSwitchEnabled = false;
+                SettingsStore.Save(_settings);
+                RunPowerShellScript("killswitch_fw.ps1", "-Action disable", "已关闭 Windows 防火墙断网锁并恢复原防火墙出站策略。");
+            }
+        }
+
+        private void EnableKillSwitchFromAudit()
+        {
+            _modalOpen = true;
+            bool ok = false;
+            try
+            {
+                ok = ModalTheme.ShowAppleConfirm(
+                    "开启极严防火墙断网锁 (Kill-Switch)",
+                    "开启后 Windows 防火墙仅放行 Mihomo、CareyClash 服务、局域网、DHCP 与 Tailscale，并阻断公网直连与 IPv6 泄露。确认开启？",
+                    _isDark, "确认开启", "取消");
+            }
+            finally { _modalOpen = false; }
+            if (!ok) return;
+            _settings.KillSwitchEnabled = true;
+            SettingsStore.Save(_settings);
+            SyncSettingsToggles();
+            RunPowerShellScript("killswitch_fw.ps1", "-Action enable", "已开启 Windows 防火墙极严断网锁 (Kill-Switch)！");
         }
 
         private void CheckWeeklyHabitSchedule()
@@ -3060,6 +3376,28 @@ namespace CareyClash.App
                         }
                     }
 
+                    if (_aiDriftAlertBar != null)
+                    {
+                        _aiDriftAlertBar.Visibility = st.AiIpDriftDetected ? Visibility.Visible : Visibility.Collapsed;
+                        if (st.AiIpDriftDetected && _txtAiDriftMsg != null)
+                        {
+                            _txtAiDriftMsg.Text = string.IsNullOrEmpty(st.AiIpDriftMessage)
+                                ? "检测到 AI 出口 IP 漂移，已自动熔断 CareyAI 为 REJECT！"
+                                : st.AiIpDriftMessage;
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(st.AiExitIp) && st.AiExitIp != "--")
+                    {
+                        _lastKnownAiIp = st.AiExitIp;
+                    }
+                    if (st.KillSwitchActive != _settings.KillSwitchEnabled)
+                    {
+                        _settings.KillSwitchEnabled = st.KillSwitchActive;
+                        SyncSettingsToggles();
+                    }
+                    UpdateAiIpLockVisuals();
+
                     if (_txtCurrentWifiLabel != null)
                     {
                         _txtCurrentWifiLabel.Text = string.IsNullOrEmpty(wifiSsid)
@@ -3123,6 +3461,7 @@ namespace CareyClash.App
                                     {
                                         if (_status.CoreRunning && (_pipeline == null || !_pipeline.CompetingProxyDetected))
                                         {
+                                            if (!string.IsNullOrEmpty(aiIp) && aiIp != "--") _lastKnownAiIp = aiIp;
                                             _txtHomeAiIp.Text = "IP：" + aiIp;
                                             _txtHomeDlIp.Text = "IP：" + dlIp;
                                             if (_txtHomeAiDelay != null)
@@ -3277,7 +3616,7 @@ namespace CareyClash.App
                 {
                     foreach (var n in _aiNodes)
                     {
-                        if (!n.IsGroup && n.Name != _activeGroup) realAiNodes.Add(n);
+                        if (!n.IsGroup && n.Name != _activeGroup && n.Name != "REJECT" && n.Name != "DIRECT") realAiNodes.Add(n);
                     }
                 }
 
@@ -3333,7 +3672,11 @@ namespace CareyClash.App
                 {
                     Text = isSingleSubReuse
                         ? "链路模式：单订阅自动复用双通道（已自动关闭链式代理防自环）"
-                        : (_settings.EnableAiChainRelay ? "链路模式：下载通道中转 → AI 代理通道落地" : "链路模式：直连 AI 代理通道"),
+                        : (_settings.EnableAiChainRelay
+                            ? (_settings.EnableHighAvailRelay
+                                ? "链路模式：CareyRelay 自动高可用中转 → AI 静态落地（IP 永不变）"
+                                : "链路模式：下载通道中转 → AI 代理通道落地")
+                            : "链路模式：直连 AI 代理通道"),
                     FontSize = 12,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(ColTextPrimary)

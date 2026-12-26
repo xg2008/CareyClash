@@ -28,7 +28,7 @@ namespace CareyClash.Installer
 
     public class InstallerWindow : Window
     {
-        private const string AppVersion = "1.01";
+        private const string AppVersion = "1.02";
         private const string EditionTag = "公开版";
 
         private TextBox _txtPath;

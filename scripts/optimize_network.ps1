@@ -1,5 +1,5 @@
-param(
-    [ValidateSet("check", "apply", "restore")]
+﻿param(
+    [ValidateSet("check", "apply", "apply-server", "restore")]
     [string]$Action = "check",
     [switch]$DisableAcSleep
 )
@@ -42,6 +42,29 @@ function Get-PhysicalAdaptersPowerState {
     return $results
 }
 
+function Get-PowerCfgAcMinutes([string]$subGroupGuid, [string]$settingGuid, [int]$defaultMin) {
+    try {
+        $out = & powercfg.exe /q SCHEME_CURRENT $subGroupGuid $settingGuid 2>$null
+        foreach ($line in $out) {
+            if ($line -match "0x([0-9a-fA-F]+)" -and ($line -match "AC" -or $line -match "交流")) {
+                $secs = [Convert]::ToInt32($matches[1], 16)
+                return [int][Math]::Round($secs / 60.0)
+            }
+        }
+    } catch {
+    }
+    return $defaultMin
+}
+
+function Get-CurrentPowerTimeouts {
+    return [PSCustomObject]@{
+        standbyAcMin   = Get-PowerCfgAcMinutes "238c9fa8-0aad-41ed-83f4-97be242c8f20" "29f6c1db-86da-48c5-9fdb-f2b67b1f44da" 30
+        hibernateAcMin = Get-PowerCfgAcMinutes "238c9fa8-0aad-41ed-83f4-97be242c8f20" "9d7815a6-7ee4-497e-8888-515a05f02364" 0
+        diskAcMin      = Get-PowerCfgAcMinutes "0012ee47-9041-4b5d-9b77-535fba8b1442" "6738e2c4-e8a5-4a42-b16a-e040e769756e" 20
+        monitorAcMin   = Get-PowerCfgAcMinutes "7516b95f-f776-4464-8c53-06167f40cc99" "3c0bc021-c8a8-4e07-a973-6b14cbcb2b7e" 15
+    }
+}
+
 if ($Action -eq "check") {
     $adapters = Get-PhysicalAdaptersPowerState
     $needsOpt = ($adapters | Where-Object { $_.AllowComputerToTurnOff -eq $true }).Count
@@ -68,12 +91,14 @@ if (-not (Test-Admin)) {
     exit $proc.ExitCode
 }
 
-if ($Action -eq "apply") {
+if ($Action -eq "apply" -or $Action -eq "apply-server") {
     $before = Get-PhysicalAdaptersPowerState
     if (-not (Test-Path $BackupFile)) {
         $backupObj = [PSCustomObject]@{
             savedAt = (Get-Date).ToString("o")
             adapters = $before
+            powerTimeouts = Get-CurrentPowerTimeouts
+            serverModeApplied = ($Action -eq "apply-server")
         }
         $backupObj | ConvertTo-Json -Depth 4 | Set-Content -Path $BackupFile -Encoding UTF8
     }
@@ -89,6 +114,15 @@ if ($Action -eq "apply") {
                 $changed++
             }
         }
+    }
+
+    if ($Action -eq "apply-server") {
+        & powercfg.exe /change standby-timeout-ac 0 | Out-Null
+        & powercfg.exe /change hibernate-timeout-ac 0 | Out-Null
+        & powercfg.exe /change disk-timeout-ac 0 | Out-Null
+        & powercfg.exe /change monitor-timeout-ac 10 | Out-Null
+        Write-Host "[CareyClash] Applied 7x24 Server Always-On mode (disabled sleep/hibernate/disk-off on AC, monitor 10m, optimized $changed physical adapter(s))." -ForegroundColor Green
+        exit 0
     }
 
     if ($DisableAcSleep) {
@@ -117,7 +151,16 @@ if ($Action -eq "restore") {
             }
         }
     }
+    if ($backup.powerTimeouts) {
+        try {
+            & powercfg.exe /change standby-timeout-ac ([int]$backup.powerTimeouts.standbyAcMin) | Out-Null
+            & powercfg.exe /change hibernate-timeout-ac ([int]$backup.powerTimeouts.hibernateAcMin) | Out-Null
+            & powercfg.exe /change disk-timeout-ac ([int]$backup.powerTimeouts.diskAcMin) | Out-Null
+            & powercfg.exe /change monitor-timeout-ac ([int]$backup.powerTimeouts.monitorAcMin) | Out-Null
+        } catch {
+        }
+    }
     Remove-Item -Path $BackupFile -Force -ErrorAction SilentlyContinue
-    Write-Host "[CareyClash] Restored $restored physical network adapter(s)." -ForegroundColor Green
+    Write-Host "[CareyClash] Restored $restored physical network adapter(s) and power settings." -ForegroundColor Green
     exit 0
 }

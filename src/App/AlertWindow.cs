@@ -98,7 +98,7 @@ namespace CareyClash.App
                 string twDelayStr = defaultTaiwanDelay > 0 ? (defaultTaiwanDelay + " ms") : "默认置顶";
                 twTxt.Children.Add(new TextBlock
                 {
-                    Text = "★ 首选节点配置 · " + twDelayStr,
+                    Text = "★ 默认下载节点 · " + twDelayStr,
                     FontSize = 10.5,
                     FontWeight = FontWeights.SemiBold,
                     Foreground = new SolidColorBrush(WpfColor.FromRgb(5, 150, 105))
@@ -122,7 +122,7 @@ namespace CareyClash.App
                     Margin = new Thickness(8, 0, 0, 0),
                     VerticalAlignment = VerticalAlignment.Center,
                     Cursor = Cursors.Hand,
-                    Child = new TextBlock { Text = "切回首选", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White }
+                    Child = new TextBlock { Text = "切回默认", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White }
                 };
                 btnTw.MouseLeftButtonUp += delegate { Choice = "taiwan"; Close(); };
                 Grid.SetColumn(btnTw, 1);

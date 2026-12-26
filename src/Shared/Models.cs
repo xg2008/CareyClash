@@ -17,6 +17,16 @@ namespace CareyClash.Shared
         public string GoogleLandingSubUrl { get; set; }
         public bool EnableAiChainRelay { get; set; }
         public string AiGroupName { get; set; }
+        public static readonly bool IsPrivateEdition = false;
+        public string DefaultAiNode { get; set; }
+        public string DefaultDownloadNode { get; set; }
+        public bool PrivateProfileEnabled { get; set; }
+
+        public string EditionLabel()
+        {
+            return IsPrivateEdition || PrivateProfileEnabled ? "私有配置" : EditionTag;
+        }
+
         public string AiSelectedNode { get; set; }
         public string UsQuotaExhaustedMonth { get; set; }
         public string RawConfigPath { get; set; }
@@ -76,6 +86,9 @@ namespace CareyClash.Shared
             EnableAiChainRelay = true;
             AiGroupName = "CareyAI";
             AiSelectedNode = "";
+            DefaultAiNode = "";
+            DefaultDownloadNode = "";
+            PrivateProfileEnabled = false;
             UsQuotaExhaustedMonth = "";
             RawConfigPath = "";
             RuntimeConfigPath = "";
@@ -414,7 +427,16 @@ namespace CareyClash.Shared
                             if (string.IsNullOrEmpty(obj.ControllerSecret)) obj.ControllerSecret = "careyclash-local-secret";
                             if (string.IsNullOrEmpty(obj.Mode)) obj.Mode = "rule";
                             if (string.IsNullOrEmpty(obj.PrimaryGroupName)) obj.PrimaryGroupName = "CareyProxy";
-                            if (obj.DefaultTaiwanNode == null) obj.DefaultTaiwanNode = "";
+                            // Older private installs had both subscriptions and the legacy lock, but no profile flag.
+                            if (!obj.PrivateProfileEnabled && obj.LockTaiwanDefault &&
+                                !string.IsNullOrWhiteSpace(obj.SubscriptionUrl) && !string.IsNullOrWhiteSpace(obj.GoogleLandingSubUrl) &&
+                                !ser.Deserialize<Dictionary<string, object>>(json).ContainsKey("PrivateProfileEnabled"))
+                                obj.PrivateProfileEnabled = true;
+                            obj.GitHubRepo = "xg2008/CareyClash";
+                            if (string.IsNullOrWhiteSpace(obj.DefaultAiNode)) obj.DefaultAiNode = "";
+                            if (string.IsNullOrWhiteSpace(obj.DefaultDownloadNode))
+                                obj.DefaultDownloadNode = obj.DefaultTaiwanNode ?? "";
+                            obj.DefaultTaiwanNode = obj.DefaultDownloadNode;
                             if (obj.TrustedWifiSsids == null) obj.TrustedWifiSsids = "";
                             if (string.IsNullOrEmpty(obj.TestTargetMode)) obj.TestTargetMode = "cloudflare";
                             if (obj.UsQuotaExhaustedMonth == null) obj.UsQuotaExhaustedMonth = "";
@@ -431,13 +453,43 @@ namespace CareyClash.Shared
             }
         }
 
+        public static void SaveDefaultNode(AppSettings settings, bool ai, string target)
+        {
+            lock (FileLock)
+            {
+                string previous = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
+                string selected = ai ? settings.AiSelectedNode : settings.LastSelectedNode;
+                try
+                {
+                    if (ai) settings.DefaultAiNode = settings.AiSelectedNode = target;
+                    else settings.DefaultDownloadNode = settings.DefaultTaiwanNode = settings.LastSelectedNode = target;
+                    Save(settings);
+                }
+                catch
+                {
+                    if (ai) { settings.DefaultAiNode = previous; settings.AiSelectedNode = selected; }
+                    else { settings.DefaultDownloadNode = settings.DefaultTaiwanNode = previous; settings.LastSelectedNode = selected; }
+                    throw;
+                }
+            }
+        }
+
         public static void Save(AppSettings settings)
         {
             lock (FileLock)
             {
                 var ser = new JavaScriptSerializer();
                 string json = ser.Serialize(settings);
-                File.WriteAllText(AppPaths.SettingsPath, json, System.Text.Encoding.UTF8);
+                // Readers in the service and the UI must see either the old or the new complete JSON.
+                string path = AppPaths.SettingsPath;
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temp, json, System.Text.Encoding.UTF8);
+                    if (File.Exists(path)) File.Replace(temp, path, null);
+                    else File.Move(temp, path);
+                }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
             }
         }
     }
@@ -635,6 +687,21 @@ namespace CareyClash.Shared
 
     public static class NodeScorer
     {
+        public static bool IsRealNode(string name, string type)
+        {
+            if (string.IsNullOrWhiteSpace(name) || IsInfoNode(name)) return false;
+            switch (name.ToUpperInvariant())
+            {
+                case "GLOBAL": case "DIRECT": case "REJECT": case "REJECT-DROP": case "PASS": case "COMPATIBLE": return false;
+            }
+            switch ((type ?? "").ToUpperInvariant())
+            {
+                case "SELECTOR": case "URLTEST": case "FALLBACK": case "LOADBALANCE": case "RELAY":
+                case "DIRECT": case "REJECT": case "REJECTDROP": case "PASS": case "COMPATIBLE": return false;
+            }
+            return true;
+        }
+
         public static bool IsInfoNode(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;

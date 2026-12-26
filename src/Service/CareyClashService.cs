@@ -75,7 +75,6 @@ namespace CareyClash.Service
         private string _activeAiNode = "";
         private string _activeWifiSsid = "";
         private bool _wifiBypassActive = false;
-        private string _lastCheckedRolloverYm = "";
         private List<RecommendedNode> _recommendedNodes = new List<RecommendedNode>();
         private readonly Dictionary<string, long> _connLastBytes = new Dictionary<string, long>(StringComparer.Ordinal);
         private volatile bool _aiHealthy = true;
@@ -138,7 +137,7 @@ namespace CareyClash.Service
                         StartCoreInternal(settings);
                         WaitForControllerReady(settings, 8000);
                         if (settings.SovereigntyGuardEnabled && settings.TunEnabled) EnsureTunInterfaceMetric(true);
-                        EnsureDefaultTaiwanNodeSelected(settings);
+                        EnsureDefaultDownloadNodeSelected(settings);
                         EnsureDefaultAiNodeSelected(settings);
                         CheckWifiOnDemand(settings);
                     }
@@ -220,13 +219,12 @@ namespace CareyClash.Service
                     StartCoreInternal(settings);
                     WaitForControllerReady(settings, 8000);
                     if (settings.SovereigntyGuardEnabled && settings.TunEnabled) EnsureTunInterfaceMetric(true);
-                    EnsureDefaultTaiwanNodeSelected(settings);
+                    EnsureDefaultDownloadNodeSelected(settings);
                     EnsureDefaultAiNodeSelected(settings);
                     RecordHeal("内核异常自动拉起");
                     return;
                 }
 
-                // Note: Monthly 1st AI rollover runs ONLY on boot/core startup (never mid-session to protect Claude)
                 CheckWifiOnDemand(settings);
                 SampleTrafficStats(settings);
                 CheckNightlyIdleCleanup(settings);
@@ -290,9 +288,10 @@ namespace CareyClash.Service
                     if (!IsCoreProcessAlive())
                     {
                         StartCoreInternal(settings);
-                        Thread.Sleep(1000);
+                        WaitForControllerReady(settings, 8000);
                     }
 
+                    ApplyConfiguredDefaults(settings);
                     FlushMihomoConnections(settings);
                     Thread.Sleep(600);
 
@@ -336,7 +335,26 @@ namespace CareyClash.Service
             }
         }
 
-        private void EnsureDefaultTaiwanNodeSelected(AppSettings settings)
+        private void ApplyConfiguredDefaults(AppSettings settings)
+        {
+            // A hot reload can restore cached choices. Reapply only explicitly configured defaults.
+            foreach (bool ai in new[] { true, false })
+            {
+                if (ai && _aiIpDriftDetected) continue;
+                string group = ai ? settings.AiGroupName : settings.PrimaryGroupName;
+                string target = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
+                if (string.IsNullOrEmpty(target)) continue;
+                try
+                {
+                    if (!FetchGroupNodes(settings, group).Contains(target)) continue;
+                    SelectProxyInMihomo(settings, group, target);
+                    if (ai) _activeAiNode = target;
+                }
+                catch (Exception ex) { Log("Apply default " + group + ": " + ex.Message); }
+            }
+        }
+
+        private void EnsureDefaultDownloadNodeSelected(AppSettings settings)
         {
             try
             {
@@ -349,15 +367,10 @@ namespace CareyClash.Service
                     if (NodeScorer.IsTaiwanNode(n)) taiwanNodes.Add(n);
                 }
 
-                if (NodeScorer.IsInfoNode(settings.DefaultTaiwanNode)) settings.DefaultTaiwanNode = "";
-                if (NodeScorer.IsInfoNode(settings.LastSelectedNode)) settings.LastSelectedNode = "";
-
-                // Stage 1 (Fast Connect): immediately select priority Taiwan node without blocking on full sweep
-                string target = "";
-                if (!string.IsNullOrEmpty(settings.LastSelectedNode) && candidates.Contains(settings.LastSelectedNode))
-                    target = settings.LastSelectedNode;
-                else if (settings.LockTaiwanDefault && !string.IsNullOrEmpty(settings.DefaultTaiwanNode) && candidates.Contains(settings.DefaultTaiwanNode))
-                    target = settings.DefaultTaiwanNode;
+                bool hasDefault = candidates.Contains(settings.DefaultDownloadNode);
+                string target;
+                if (hasDefault) target = settings.DefaultDownloadNode;
+                else if (candidates.Contains(settings.LastSelectedNode)) target = settings.LastSelectedNode;
                 else if (settings.LockTaiwanDefault && taiwanNodes.Count > 0)
                     target = taiwanNodes[0];
                 else
@@ -367,7 +380,7 @@ namespace CareyClash.Service
                 int quickDelay = TestSingleDelay(settings, target);
 
                 // Only if the priority Taiwan node failed quick test, fail over in parallel to other Taiwan nodes
-                if (quickDelay <= 0 && settings.LockTaiwanDefault && taiwanNodes.Count > 1)
+                if (!hasDefault && quickDelay <= 0 && settings.LockTaiwanDefault && taiwanNodes.Count > 1)
                 {
                     var twDelays = new Dictionary<string, int>(StringComparer.Ordinal);
                     twDelays[target] = 0;
@@ -412,13 +425,8 @@ namespace CareyClash.Service
                     }
                 }
 
-                if (NodeScorer.IsTaiwanNode(target))
-                {
-                    settings.DefaultTaiwanNode = target;
-                    _defaultTaiwanDelay = quickDelay > 0 ? quickDelay : -1;
-                }
-                settings.LastSelectedNode = target;
-                SettingsStore.Save(settings);
+                // A fallback is temporary. Never save a stale settings snapshot after a slow probe.
+                _defaultTaiwanDelay = hasDefault && quickDelay > 0 ? quickDelay : -1;
                 if (quickDelay > 0) NodeHistoryStore.RecordSingle(target, quickDelay, true, "fast_boot_tw");
                 Log("Fast-connect active download node: " + target + " (" + quickDelay + "ms)");
 
@@ -446,7 +454,7 @@ namespace CareyClash.Service
                     });
                 }
             }
-            catch (Exception ex) { Log("EnsureDefaultTaiwanNodeSelected warn: " + ex.Message); }
+            catch (Exception ex) { Log("EnsureDefaultDownloadNodeSelected warn: " + ex.Message); }
         }
 
         private List<RecommendedNode> BuildTop5Recommendations(AppSettings settings)
@@ -518,68 +526,14 @@ namespace CareyClash.Service
                 var aiNodes = FetchGroupNodes(settings, aiGroup);
                 if (aiNodes.Count == 0) return;
 
-                bool usExhausted = ConfigBuilder.IsUsQuotaExhaustedThisMonth(settings);
-                string currentYm = DateTime.Now.ToString("yyyy-MM");
-                _lastCheckedRolloverYm = currentYm;
-
-                bool singleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
-                string target = "";
-                if (singleSubReuse && !string.IsNullOrEmpty(settings.AiSelectedNode) && aiNodes.Contains(settings.AiSelectedNode))
-                {
-                    target = settings.AiSelectedNode;
-                }
-                if (string.IsNullOrEmpty(target))
-                {
-                    if (!usExhausted)
-                    {
-                        // From 1st of next month (or normal months), prefer US node
-                        foreach (string n in aiNodes) { if (NodeScorer.IsUsNode(n)) { target = n; break; } }
-                    }
-                    else
-                    {
-                        // Current month US quota exhausted -> use Singapore
-                        foreach (string n in aiNodes) { if (NodeScorer.IsSingaporeNode(n)) { target = n; break; } }
-                    }
-                }
-                if (string.IsNullOrEmpty(target) && !string.IsNullOrEmpty(settings.AiSelectedNode) && aiNodes.Contains(settings.AiSelectedNode))
-                    target = settings.AiSelectedNode;
-                if (string.IsNullOrEmpty(target)) target = aiNodes[0];
-
+                if (_aiIpDriftDetected) return;
+                string target = aiNodes.Contains(settings.DefaultAiNode) ? settings.DefaultAiNode
+                    : aiNodes.Contains(settings.AiSelectedNode) ? settings.AiSelectedNode : aiNodes[0];
                 SelectProxyInMihomo(settings, aiGroup, target);
                 _activeAiNode = target;
-                settings.AiSelectedNode = target;
-                SettingsStore.Save(settings);
-                Log("CareyAI node active: " + target + (singleSubReuse ? " (single-sub dual-channel reuse, chain relay auto-disabled)" : (usExhausted ? " (US exhausted this month -> SG)" : " (US primary)")));
+                Log("CareyAI node active: " + target);
             }
             catch (Exception ex) { Log("EnsureDefaultAiNodeSelected warn: " + ex.Message); }
-        }
-
-        private void CheckMonthlyAiRollover(AppSettings settings)
-        {
-            try
-            {
-                string currentYm = DateTime.Now.ToString("yyyy-MM");
-                if (string.Equals(_lastCheckedRolloverYm, currentYm, StringComparison.Ordinal)) return;
-                _lastCheckedRolloverYm = currentYm;
-                if (!ConfigBuilder.IsUsQuotaExhaustedThisMonth(settings))
-                {
-                    string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-                    var aiNodes = FetchGroupNodes(settings, aiGroup);
-                    foreach (string n in aiNodes)
-                    {
-                        if (NodeScorer.IsUsNode(n))
-                        {
-                            SelectProxyInMihomo(settings, aiGroup, n);
-                            _activeAiNode = n;
-                            settings.AiSelectedNode = n;
-                            SettingsStore.Save(settings);
-                            Log("Monthly 1st rollover: auto-switched CareyAI back to US node -> " + n);
-                            break;
-                        }
-                    }
-                }
-            }
-            catch { }
         }
 
         private void CheckWifiOnDemand(AppSettings settings)
@@ -693,16 +647,10 @@ namespace CareyClash.Service
             foreach (object item in all)
             {
                 string nm = item != null ? item.ToString() : "";
-                if (string.IsNullOrEmpty(nm) || nm == "DIRECT" || nm == "REJECT" || NodeScorer.IsInfoNode(nm)) continue;
-                if (proxies.ContainsKey(nm))
-                {
-                    var nd = proxies[nm] as Dictionary<string, object>;
-                    if (nd != null && nd.ContainsKey("type") && nd["type"] != null)
-                    {
-                        string t = nd["type"].ToString();
-                        if (t == "Selector" || t == "URLTest" || t == "Fallback") continue;
-                    }
-                }
+                if (!proxies.ContainsKey(nm)) continue;
+                var nd = proxies[nm] as Dictionary<string, object>;
+                if (nd == null || nd.ContainsKey("all") || !nd.ContainsKey("type") ||
+                    !NodeScorer.IsRealNode(nm, Convert.ToString(nd["type"]))) continue;
                 list.Add(nm);
             }
             return list;
@@ -1210,7 +1158,7 @@ namespace CareyClash.Service
                     Log("SovereigntyGuard: own core down or bind/TUN error detected, restarting CareyClash Mihomo core...");
                     StartCoreInternal(settings);
                     WaitForControllerReady(settings, 8000);
-                    EnsureDefaultTaiwanNodeSelected(settings);
+                    EnsureDefaultDownloadNodeSelected(settings);
                     EnsureDefaultAiNodeSelected(settings);
                 }
 
@@ -1445,6 +1393,7 @@ namespace CareyClash.Service
                 if (!IsCoreProcessAlive()) return false;
                 string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "path", AppPaths.RuntimeConfigPath } });
                 LoopbackHttp("PUT", settings.ControllerPort, "/configs?force=true", body, settings.ControllerSecret, 6000);
+                ApplyConfiguredDefaults(settings);
                 Log("Mihomo hot-reloaded runtime_config.yaml with 0ms TUN vacuum.");
                 return true;
             }
@@ -1555,7 +1504,7 @@ namespace CareyClash.Service
                         {
                             WaitForControllerReady(bgSettings, 8000);
                             if (bgSettings.SovereigntyGuardEnabled && bgSettings.TunEnabled) EnsureTunInterfaceMetric(true);
-                            EnsureDefaultTaiwanNodeSelected(bgSettings);
+                            EnsureDefaultDownloadNodeSelected(bgSettings);
                             EnsureDefaultAiNodeSelected(bgSettings);
                             CheckWifiOnDemand(bgSettings);
                         }
@@ -1593,7 +1542,7 @@ namespace CareyClash.Service
                         {
                             WaitForControllerReady(bgSettings, 8000);
                             if (bgSettings.SovereigntyGuardEnabled && bgSettings.TunEnabled) EnsureTunInterfaceMetric(true);
-                            EnsureDefaultTaiwanNodeSelected(bgSettings);
+                            EnsureDefaultDownloadNodeSelected(bgSettings);
                             EnsureDefaultAiNodeSelected(bgSettings);
                             CheckWifiOnDemand(bgSettings);
                         }
@@ -1608,17 +1557,8 @@ namespace CareyClash.Service
                     bool updateLocked = string.Equals(ctx.Request.QueryString["update"], "1", StringComparison.OrdinalIgnoreCase);
                     _aiIpDriftDetected = false;
                     _aiIpDriftMessage = "";
-                    string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-                    string target = settings.AiSelectedNode ?? "";
-                    if (!string.IsNullOrEmpty(target) && !string.Equals(target, "REJECT", StringComparison.OrdinalIgnoreCase))
-                    {
-                        try { SelectProxyInMihomo(settings, aiGroup, target); _activeAiNode = target; } catch { }
-                    }
-                    else
-                    {
-                        EnsureDefaultAiNodeSelected(settings);
-                        target = _activeAiNode;
-                    }
+                    EnsureDefaultAiNodeSelected(settings);
+                    string target = _activeAiNode;
                     FlushMihomoConnections(settings);
 
                     if (updateLocked)
@@ -1629,6 +1569,7 @@ namespace CareyClash.Service
                             freshIp = _aiExitIp;
                         if (!string.IsNullOrEmpty(freshIp))
                         {
+                            settings = SettingsStore.Load();
                             settings.LockedAiExitIp = freshIp;
                             settings.AiIpGuardEnabled = true;
                             SettingsStore.Save(settings);
@@ -1665,7 +1606,7 @@ namespace CareyClash.Service
                         {
                             WaitForControllerReady(bgSettings, 8000);
                             if (bgSettings.SovereigntyGuardEnabled && bgSettings.TunEnabled) EnsureTunInterfaceMetric(true);
-                            EnsureDefaultTaiwanNodeSelected(bgSettings);
+                            EnsureDefaultDownloadNodeSelected(bgSettings);
                             EnsureDefaultAiNodeSelected(bgSettings);
                             CheckWifiOnDemand(bgSettings);
                         }

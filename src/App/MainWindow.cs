@@ -15,6 +15,7 @@ using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using Forms = System.Windows.Forms;
 using CareyClash.Shared;
 using WpfBrush = System.Windows.Media.Brush;
 using WpfColor = System.Windows.Media.Color;
@@ -25,8 +26,11 @@ using LinearGradientBrush = System.Windows.Media.LinearGradientBrush;
 
 namespace CareyClash.App
 {
-    public class MainWindow : Window
+    public class MainWindow : Window, Forms.IWin32Window
     {
+        IntPtr Forms.IWin32Window.Handle { get { return new System.Windows.Interop.WindowInteropHelper(this).Handle; } }
+        private TextBlock _nodeStatus;
+        private bool _applyingDefault;
         private AppSettings _settings;
         private readonly CoreClient _client = new CoreClient();
         private DaemonStatus _status = new DaemonStatus();
@@ -167,7 +171,7 @@ namespace CareyClash.App
             if (_settings.DisableSystemProxy) _client.DisableWindowsSystemProxy();
             if (_settings.AutoStartEnabled) EnsureAutoStartRegistry(true);
 
-            Title = "CareyClash";
+            Title = "CareyClash v" + AppSettings.AppVersion + " · " + _settings.EditionLabel();
             Width = 392;
             Height = 736;
             WindowStyle = WindowStyle.None;
@@ -689,6 +693,9 @@ namespace CareyClash.App
             };
             Grid.SetRow(lblTitle, 0);
             grid.Children.Add(lblTitle);
+            grid.Children.Add(new TextBlock { Text = "v" + AppSettings.AppVersion + " · " + _settings.EditionLabel(),
+                FontSize = 11, Foreground = new SolidColorBrush(ColTextSub), HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center });
 
             var heroStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Stretch };
             Grid.SetRow(heroStack, 1);
@@ -1148,7 +1155,7 @@ namespace CareyClash.App
 
             _txtSubTabGoogle = new TextBlock
             {
-                Text = "AI代理通道",
+                Text = "AI 代理通道",
                 FontSize = 12.5,
                 FontWeight = FontWeights.Bold,
                 Foreground = new SolidColorBrush(ColIosBlue),
@@ -1192,6 +1199,13 @@ namespace CareyClash.App
             var sv = CreateCleanScrollViewer();
             Grid.SetRow(sv, 2);
             grid.Children.Add(sv);
+
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _nodeStatus = new TextBlock { Text = "右键节点可设为默认，单击仅切换当前连接", FontSize = 11,
+                TextTrimming = TextTrimming.CharacterEllipsis, Foreground = new SolidColorBrush(ColTextSub),
+                Margin = new Thickness(6, 6, 6, 0) };
+            Grid.SetRow(_nodeStatus, 3);
+            grid.Children.Add(_nodeStatus);
 
             _nodesListStack = new StackPanel { Margin = new Thickness(0, 0, 0, 12) };
             sv.Content = _nodesListStack;
@@ -1267,7 +1281,7 @@ namespace CareyClash.App
             stack.Children.Add(new TextBlock { Text = "设置", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), Margin = new Thickness(2, 0, 0, 10) });
 
             // Group 1: General, Appearance, Backup, Auto-Update & Disclaimer (v1.01)
-            stack.Children.Add(CreateGroupHeader("通用、外观与系统（v" + AppSettings.AppVersion + " " + AppSettings.EditionTag + "）"));
+            stack.Children.Add(CreateGroupHeader("通用、外观与系统（v" + AppSettings.AppVersion + " " + _settings.EditionLabel() + "）"));
             var genCard = CreateIosGroupCard();
             stack.Children.Add(genCard);
             var genStack = new StackPanel();
@@ -1361,6 +1375,7 @@ namespace CareyClash.App
                         {
                             _settings = SettingsStore.Load();
                             _isDark = string.Equals(_settings.ThemeMode, "dark", StringComparison.OrdinalIgnoreCase);
+                            Title = "CareyClash v" + AppSettings.AppVersion + " · " + _settings.EditionLabel();
                             RebuildUiPreservingTab(3);
                             if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
                         }
@@ -1735,7 +1750,7 @@ namespace CareyClash.App
             {
                 try
                 {
-                    // Stage 1 (Fast Connect): prioritize testing & displaying active Singapore (AI) + Taiwan (Download) immediately
+                    // Probe the active nodes first.
                     int waited = 0;
                     while (!_status.CoreRunning && waited < 3500)
                     {
@@ -1745,11 +1760,10 @@ namespace CareyClash.App
 
                     if (_status.CoreRunning)
                     {
-                        bool usExhausted = ConfigBuilder.IsUsQuotaExhaustedThisMonth(_settings);
                         var priorityTargets = new List<ProxyNodeInfo>();
                         foreach (var n in _aiNodes)
                         {
-                            bool isPreferredAi = usExhausted ? NodeScorer.IsSingaporeNode(n.Name) : NodeScorer.IsUsNode(n.Name);
+                            bool isPreferredAi = n.Name == _settings.DefaultAiNode;
                             if (string.Equals(n.Name, _currentAiNode, StringComparison.Ordinal) || isPreferredAi)
                             {
                                 priorityTargets.Add(n);
@@ -1758,7 +1772,7 @@ namespace CareyClash.App
                         }
                         foreach (var n in _nodes)
                         {
-                            if (string.Equals(n.Name, _currentNode, StringComparison.Ordinal) || NodeScorer.IsTaiwanNode(n.Name))
+                            if (string.Equals(n.Name, _currentNode, StringComparison.Ordinal) || n.Name == _settings.DefaultDownloadNode)
                             {
                                 priorityTargets.Add(n);
                                 break;
@@ -1805,6 +1819,7 @@ namespace CareyClash.App
                         string newGoogle = File.Exists(AppPaths.GoogleSubPath) ? File.ReadAllText(AppPaths.GoogleSubPath, System.Text.Encoding.UTF8) : "";
 
                         bool subChanged = !string.Equals(oldRaw, newRaw, StringComparison.Ordinal) || !string.Equals(oldGoogle, newGoogle, StringComparison.Ordinal);
+                        if (_status.CoreRunning && !subChanged) _client.ApplyLocalDefaults(_settings);
                         if (_status.CoreRunning && subChanged)
                         {
                             _client.RestartCore(_settings);
@@ -1813,7 +1828,7 @@ namespace CareyClash.App
                         RefreshStateAsync();
                     }
 
-                    // Background delay test for remaining nodes (after Singapore + Taiwan are already connected and smooth)
+                    // Background delay test for remaining nodes
                     if (_status.CoreRunning)
                     {
                         Thread.Sleep(1500);
@@ -1896,7 +1911,17 @@ namespace CareyClash.App
                         }
                         else if (interactive)
                         {
-                            InvokeUi(delegate { ShowModalInfo("当前已是最新版本（v" + AppSettings.AppVersion + " " + AppSettings.EditionTag + "）。"); });
+                            InvokeUi(delegate
+                            {
+                                _modalOpen = true;
+                                try
+                                {
+                                    if (ModalTheme.ShowAppleConfirm("检查更新", "当前为 v" + AppSettings.AppVersion + " " +
+                                        _settings.EditionLabel() + "。如需获取同版本更新，可下载 Windows 安装包覆盖安装，保留本地配置。",
+                                        _isDark, "前往下载", "关闭")) Process.Start(url);
+                                }
+                                finally { _modalOpen = false; }
+                            });
                         }
                     }
                 }
@@ -2045,7 +2070,7 @@ namespace CareyClash.App
 
             // 1. Claude Reachability & Region
             string regionText = ok1 ? ("通过 (" + r.ExitRegion + " · " + r.ClaudeLatencyMs + "ms)") : ("异常 (" + r.ExitRegion + " 建议切换AI节点)");
-            _auditItemsStack.Children.Add(CreateAuditActionRow("Claude 官网与出口地区", regionText, ok1, "设为首选", delegate { SelectBestTaiwanNode(); }, true));
+            _auditItemsStack.Children.Add(CreateAuditActionRow("Claude 官网与出口地区", regionText, ok1, "切换默认节点", delegate { PickDefaultNode(false); }, true));
 
             // 2. Fixed Node Lock + AI IP Guard (Combined)
             string item2Desc = ok2
@@ -2420,14 +2445,14 @@ namespace CareyClash.App
 
         private void HandleUnstableAlertIfNeeded(DaemonStatus st)
         {
-            if (!st.IsUnstable || string.IsNullOrEmpty(st.AlertId)) return;
+            if (_modalOpen || !st.IsUnstable || string.IsNullOrEmpty(st.AlertId)) return;
             if (st.AlertId == _lastHandledAlertId) return;
             if (DateTime.UtcNow < _suppressAlertsUntilUtc) return;
 
             _lastHandledAlertId = st.AlertId;
             _pinnedTop5 = st.RecommendedNodes != null ? new List<RecommendedNode>(st.RecommendedNodes) : new List<RecommendedNode>();
 
-            string twNode = !string.IsNullOrEmpty(st.DefaultTaiwanNode) ? st.DefaultTaiwanNode : GetEffectiveDefaultTaiwanNode();
+            string twNode = AvailableDownloadDefault();
             int twDelay = st.DefaultTaiwanDelay > 0 ? st.DefaultTaiwanDelay : GetNodeDelayByName(twNode);
 
             _modalOpen = true;
@@ -2461,30 +2486,10 @@ namespace CareyClash.App
             finally { _modalOpen = false; }
         }
 
-        private string GetEffectiveDefaultTaiwanNode()
+        private string AvailableDownloadDefault()
         {
-            if (!string.IsNullOrEmpty(_settings.DefaultTaiwanNode))
-            {
-                foreach (var n in _nodes)
-                {
-                    if (!n.IsGroup && string.Equals(n.Name, _settings.DefaultTaiwanNode, StringComparison.Ordinal))
-                        return _settings.DefaultTaiwanNode;
-                }
-            }
-            string best = "";
-            int bestDelay = int.MaxValue;
-            foreach (var n in _nodes)
-            {
-                if (n.IsGroup || !NodeScorer.IsTaiwanNode(n.Name)) continue;
-                if (string.IsNullOrEmpty(best)) best = n.Name;
-                if (n.Delay > 0 && n.Delay < bestDelay) { bestDelay = n.Delay; best = n.Name; }
-            }
-            if (!string.IsNullOrEmpty(best) && string.IsNullOrEmpty(_settings.DefaultTaiwanNode))
-            {
-                _settings.DefaultTaiwanNode = best;
-                SettingsStore.Save(_settings);
-            }
-            return best;
+            return _nodes.Exists(n => !n.IsGroup && n.Name == _settings.DefaultDownloadNode)
+                ? _settings.DefaultDownloadNode : "";
         }
 
         private int GetNodeDelayByName(string name)
@@ -2495,48 +2500,6 @@ namespace CareyClash.App
                 if (string.Equals(n.Name, name, StringComparison.Ordinal)) return n.Delay;
             }
             return -1;
-        }
-
-        private void SelectBestTaiwanNode()
-        {
-            if (!_status.CoreRunning || _nodes.Count == 0) return;
-            RunBackground(delegate
-            {
-                var twDelays = new Dictionary<string, int>(StringComparer.Ordinal);
-                foreach (var n in _nodes)
-                {
-                    if (n.IsGroup || !NodeScorer.IsTaiwanNode(n.Name)) continue;
-                    int d = _client.TestNodeDelay(_settings, n.Name);
-                    twDelays[n.Name] = d;
-                    n.Delay = d;
-                }
-                NodeHistoryStore.RecordBatch(twDelays, "ui_tw");
-                var histDb = NodeHistoryStore.Load();
-
-                string bestTw = "";
-                int bestScore = int.MaxValue;
-                foreach (var kv in twDelays)
-                {
-                    if (kv.Value <= 0) continue;
-                    var stats = NodeHistoryStore.GetTenDayStats(histDb, kv.Key);
-                    int sc = NodeScorer.ComputeTaiwanScore(kv.Value, stats);
-                    if (sc < bestScore) { bestScore = sc; bestTw = kv.Key; }
-                }
-
-                if (!string.IsNullOrEmpty(bestTw))
-                {
-                    _settings.DefaultTaiwanNode = bestTw;
-                    SettingsStore.Save(_settings);
-                    _client.SelectNode(_settings, _activeGroup, bestTw);
-                    _currentNode = bestTw;
-                    RefreshStateAsync();
-                    InvokeUi(delegate { if (_activeTab == 2) RunClaudeAuditAsync(); });
-                }
-                else
-                {
-                    InvokeUi(delegate { ShowModalInfo("未检测到可用台湾节点，请在节点列表手动选择。"); });
-                }
-            });
         }
 
         private void ShowModalInfo(string msg)
@@ -3251,7 +3214,7 @@ namespace CareyClash.App
                 });
                 _nodes = snapshot;
                 _aiNodes = aiSnapshot;
-                string twDef = GetEffectiveDefaultTaiwanNode();
+                string twDef = AvailableDownloadDefault();
                 _pinnedTop5 = NodeScorer.BuildTop5FromNodes(_nodes, twDef);
 
                 InvokeUi(delegate { _txtTestAllLabel.Text = "全部测速"; RenderNodeList(); });
@@ -3288,25 +3251,142 @@ namespace CareyClash.App
             });
         }
 
-        private void ToggleUsQuotaExhaustedMonth()
+        private List<ProxyNodeInfo> ChannelNodes(bool ai)
         {
-            bool curExhausted = ConfigBuilder.IsUsQuotaExhaustedThisMonth(_settings);
-            _settings.UsQuotaExhaustedMonth = curExhausted ? "" : DateTime.Now.ToString("yyyy-MM");
-            SettingsStore.Save(_settings);
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            return (ai ? _aiNodes : _nodes).FindAll(n => !n.IsGroup && NodeScorer.IsRealNode(n.Name, n.Type)
+                && n.Name != _activeGroup && n.Name != _settings.AiGroupName && seen.Add(n.Name));
+        }
+
+        private string DefaultName(bool ai)
+        {
+            string name = ai ? _settings.DefaultAiNode : _settings.DefaultDownloadNode;
+            return string.IsNullOrWhiteSpace(name) ? "未指定" : name;
+        }
+
+        private void AddDefaultHeader(bool ai)
+        {
+            var bar = new DockPanel { Margin = new Thickness(6, 4, 2, 8) };
+            var button = CreatePillActionButton("切换默认节点", true, delegate { PickDefaultNode(ai); }, new Thickness(8, 0, 0, 0));
+            button.Padding = new Thickness(9, 5, 9, 5);
+            DockPanel.SetDock(button, Dock.Right);
+            bar.Children.Add(button);
+            string label = (ai ? "默认 AI 节点：" : "默认下载节点：") + DefaultName(ai);
+            bar.Children.Add(new TextBlock { Text = label, ToolTip = label, FontSize = 12, FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
+                Foreground = new SolidColorBrush(ColTextPrimary) });
+            _nodesListStack.Children.Add(bar);
+        }
+
+        private void PickDefaultNode(bool ai)
+        {
+            if (_applyingDefault) return;
+            var nodes = ChannelNodes(ai);
+            if (nodes.Count == 0) { SetNodeStatus("暂无可选节点，请先同步订阅。"); return; }
+            string current = ai ? _settings.DefaultAiNode : _settings.DefaultDownloadNode;
+            string target = null;
+            _modalOpen = true;
+            try
+            {
+                StackPanel body;
+                var picker = ModalTheme.CreateSheetWindow(ai ? "切换默认 AI 节点" : "切换默认下载节点",
+                    380, Math.Min(490, 104 + 50 * nodes.Count), _isDark, out body);
+                picker.Owner = this;
+                foreach (var node in nodes)
+                {
+                    string name = node.Name;
+                    bool active = name == current;
+                    var row = new DockPanel();
+                    var delay = new TextBlock { Text = node.Delay > 0 ? node.Delay + " ms" : node.Delay == 0 ? "超时" : "未测速",
+                        FontSize = 12, Foreground = new SolidColorBrush(node.Delay > 0 ? ColEmerald : ColTextSub),
+                        Margin = new Thickness(10, 0, 0, 0) };
+                    DockPanel.SetDock(delay, Dock.Right);
+                    row.Children.Add(delay);
+                    row.Children.Add(new TextBlock { Text = (active ? "★ 默认  " : "") + name, ToolTip = name,
+                        FontWeight = active ? FontWeights.Bold : FontWeights.Normal, TextTrimming = TextTrimming.CharacterEllipsis,
+                        Foreground = new SolidColorBrush(active ? ColIosBlue : ColTextPrimary) });
+                    var item = new Border { Child = row, Cursor = Cursors.Hand, Padding = new Thickness(12, 10, 12, 10),
+                        Margin = new Thickness(0, 0, 0, 5), CornerRadius = new CornerRadius(10),
+                        Background = new SolidColorBrush(active ? WpfColor.FromArgb(35, 0, 122, 255) : ColCard) };
+                    item.MouseLeftButtonUp += delegate { target = name; picker.Close(); };
+                    body.Children.Add(item);
+                }
+                picker.ShowDialog();
+            }
+            finally { _modalOpen = false; }
+            if (target != null) ConfirmDefaultNode(ai, target);
+        }
+
+        private void AttachDefaultMenu(Grid row, bool ai, string name)
+        {
+            var action = new MenuItem { Header = "设为默认", IsEnabled = name != (ai ? _settings.DefaultAiNode : _settings.DefaultDownloadNode) };
+            action.Click += delegate { ConfirmDefaultNode(ai, name); };
+            row.ContextMenu = new ContextMenu();
+            row.ContextMenu.Items.Add(action);
+        }
+
+        private void SetNodeStatus(string message)
+        {
+            _nodeStatus.Text = message;
+            _nodeStatus.ToolTip = message;
+        }
+
+        private void ConfirmDefaultNode(bool ai, string target)
+        {
+            if (_applyingDefault || target == (ai ? _settings.DefaultAiNode : _settings.DefaultDownloadNode)) return;
+            string channel = ai ? "AI代理通道" : "下载代理通道";
+            _modalOpen = true;
+            try
+            {
+                if (Forms.MessageBox.Show(this, "确认把默认【" + channel + "】节点「" + DefaultName(ai) + "」切换成「" + target + "」吗？",
+                    "确认切换默认节点（1/2）", Forms.MessageBoxButtons.YesNo, Forms.MessageBoxIcon.Question,
+                    Forms.MessageBoxDefaultButton.Button2) != Forms.DialogResult.Yes) return;
+                if (Forms.MessageBox.Show(this, "切换到「" + target + "」，有可能对你的 Claude、Gemini 等高风险 AI 工具产生影响，甚至存在封号的风险，确认继续吗？",
+                    "高风险二次确认（2/2）", Forms.MessageBoxButtons.YesNo, Forms.MessageBoxIcon.Warning,
+                    Forms.MessageBoxDefaultButton.Button2) != Forms.DialogResult.Yes) return;
+                if (!ChannelNodes(ai).Exists(n => n.Name == target))
+                {
+                    SetNodeStatus("节点已不可用，请重新选择。");
+                    return;
+                }
+                SettingsStore.SaveDefaultNode(_settings, ai, target);
+            }
+            catch (Exception ex) { SetNodeStatus("保存失败：" + ex.Message); return; }
+            finally { _modalOpen = false; }
+
+            _applyingDefault = true;
+            string group = ai ? _settings.AiGroupName : _activeGroup;
+            SetNodeStatus(channel + "默认节点已保存，正在应用…");
+            RenderNodeList();
             RunBackground(delegate
             {
-                string target = "";
-                foreach (var n in _aiNodes)
+                string message;
+                bool switched = false;
+                try
                 {
-                    if (!curExhausted && NodeScorer.IsSingaporeNode(n.Name)) { target = n.Name; break; }
-                    if (curExhausted && NodeScorer.IsUsNode(n.Name)) { target = n.Name; break; }
+                    var status = _client.GetDaemonStatus(_settings);
+                    if (!status.CoreRunning) message = "已保存，下次连接时生效";
+                    else if (ai && status.AiIpDriftDetected) message = "已保存，请先解除 AI 出口保护";
+                    else
+                    {
+                        _client.SwitchGroup(_settings, group, target);
+                        switched = true;
+                        message = "已切换";
+                    }
                 }
-                if (!string.IsNullOrEmpty(target))
+                catch (Exception ex) { message = "已保存，实时切换失败：" + ex.Message; }
+                InvokeUi(delegate
                 {
-                    _client.SelectGroupNode(_settings, _settings.AiGroupName, target, true);
-                    _currentAiNode = target;
-                }
-                RefreshStateAsync();
+                    _applyingDefault = false;
+                    if (switched || !_status.CoreRunning)
+                    {
+                        if (ai) _currentAiNode = target;
+                        else _currentNode = target;
+                    }
+                    SetNodeStatus(channel + message + " · " + target);
+                    RenderNodeList();
+                    RefreshStateAsync();
+                });
             });
         }
 
@@ -3334,15 +3414,21 @@ namespace CareyClash.App
                 {
                     List<ProxyNodeInfo> offAirport, offAi;
                     _client.ReadOfflineNodesFromYaml(_settings, out offAirport, out offAi);
-                    if ((nodes == null || nodes.Count == 0) && offAirport.Count > 0)
+                    if (nodes == null || nodes.Count == 0)
                     {
                         nodes = offAirport;
-                        if (string.IsNullOrEmpty(cur)) cur = !string.IsNullOrEmpty(_settings.LastSelectedNode) ? _settings.LastSelectedNode : offAirport[0].Name;
+                        if (!st.CoreRunning || string.IsNullOrEmpty(cur))
+                            cur = offAirport.Exists(n => n.Name == _settings.DefaultDownloadNode) ? _settings.DefaultDownloadNode
+                                : offAirport.Exists(n => n.Name == _settings.LastSelectedNode) ? _settings.LastSelectedNode
+                                : offAirport.Count > 0 ? offAirport[0].Name : "";
                     }
-                    if ((aiNodes == null || aiNodes.Count == 0) && offAi.Count > 0)
+                    if (aiNodes == null || aiNodes.Count == 0)
                     {
                         aiNodes = offAi;
-                        if (string.IsNullOrEmpty(curAi)) curAi = !string.IsNullOrEmpty(_settings.AiSelectedNode) ? _settings.AiSelectedNode : offAi[0].Name;
+                        if (!st.CoreRunning || string.IsNullOrEmpty(curAi))
+                            curAi = offAi.Exists(n => n.Name == _settings.DefaultAiNode) ? _settings.DefaultAiNode
+                                : offAi.Exists(n => n.Name == _settings.AiSelectedNode) ? _settings.AiSelectedNode
+                                : offAi.Count > 0 ? offAi[0].Name : "";
                     }
                 }
 
@@ -3425,7 +3511,7 @@ namespace CareyClash.App
                             : ("AI: " + curAi);
 
                         string aiDisplay = string.IsNullOrEmpty(curAi) ? "未同步" : curAi;
-                        string dlDisplay = string.IsNullOrEmpty(cur) ? "首选节点" : cur;
+                        string dlDisplay = string.IsNullOrEmpty(cur) ? DefaultName(false) : cur;
                         _txtHomeAiNode.Text = aiDisplay;
                         _txtHomeDlNode.Text = dlDisplay;
 
@@ -3519,6 +3605,7 @@ namespace CareyClash.App
                     {
                         _aiNodes = aiNodes;
                         _currentAiNode = curAi;
+                        if (nodes == null) RenderNodeList();
                     }
 
                     if (nodes != null)
@@ -3567,26 +3654,10 @@ namespace CareyClash.App
             _nodesListStack.Children.Clear();
             var histDb = NodeHistoryStore.Load();
 
-            // TAB 0: AI代理通道（谷歌自建 3 节点 + 月初自动切回美国）
+            AddDefaultHeader(_nodeSubTab == 0);
             if (_nodeSubTab == 0)
             {
-                bool usExhausted = ConfigBuilder.IsUsQuotaExhaustedThisMonth(_settings);
                 bool isSingleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(_settings);
-                var aiHdrGrid = new Grid { Margin = new Thickness(6, 4, 2, 8) };
-                aiHdrGrid.Children.Add(new TextBlock
-                {
-                    Text = "AI 代理通道（AI 工具纯净落地）",
-                    FontSize = 11.5,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(WpfColor.FromRgb(79, 70, 229)),
-                    VerticalAlignment = VerticalAlignment.Center
-                });
-                var btnQuota = CreatePillActionButton(usExhausted ? "恢复美国" : "标美国超额", false, delegate { ToggleUsQuotaExhaustedMonth(); }, new Thickness(0));
-                btnQuota.Padding = new Thickness(9, 4, 9, 4);
-                btnQuota.HorizontalAlignment = HorizontalAlignment.Right;
-                // Public edition: US quota toggle hidden
-                _nodesListStack.Children.Add(aiHdrGrid);
-
                 var aiCard = CreateIosGroupCard();
                 aiCard.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 99, 102, 241));
                 aiCard.BorderThickness = new Thickness(1);
@@ -3602,24 +3673,14 @@ namespace CareyClash.App
                     {
                         Text = isSingleSubReuse
                             ? "单订阅双通道复用模式 · 已自动关闭链式防自环，可独立锁定 AI 节点"
-                            : (usExhausted
-                                ? "AI 纯净落地通道 · 支持自由选择任意节点锁定"
-                                : "AI 纯净落地通道 · 支持自由选择任意节点锁定"),
+                            : "AI 代理通道 · 默认节点与下载通道独立设置",
                         FontSize = 10.8,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(199, 210, 254) : WpfColor.FromRgb(67, 56, 202))
                     }
                 });
 
-                var realAiNodes = new List<ProxyNodeInfo>();
-                if (_aiNodes != null)
-                {
-                    foreach (var n in _aiNodes)
-                    {
-                        if (!n.IsGroup && n.Name != _activeGroup && n.Name != "REJECT" && n.Name != "DIRECT") realAiNodes.Add(n);
-                    }
-                }
-
+                var realAiNodes = ChannelNodes(true);
                 if (realAiNodes.Count == 0)
                 {
                     var emptyStack = new StackPanel { Margin = new Thickness(16, 22, 16, 22), HorizontalAlignment = HorizontalAlignment.Center };
@@ -3650,13 +3711,7 @@ namespace CareyClash.App
                     for (int i = 0; i < realAiNodes.Count; i++)
                     {
                         var n = realAiNodes[i];
-                        string roleTag = isSingleSubReuse
-                            ? (NodeScorer.IsUsNode(n.Name) ? "美国·AI复用"
-                                : (NodeScorer.IsSingaporeNode(n.Name) ? "新加坡·AI复用"
-                                : (NodeScorer.IsJapanNode(n.Name) ? "日本·AI复用" : "AI复用")))
-                            : (NodeScorer.IsUsNode(n.Name) ? (usExhausted ? "美国·本月超额" : "美国·主用")
-                                : (NodeScorer.IsSingaporeNode(n.Name) ? (usExhausted ? "新加坡·当前" : "新加坡·冷备")
-                                : (NodeScorer.IsJapanNode(n.Name) ? "日本·冷备" : "AI通道")));
+                        string roleTag = n.Name == _settings.DefaultAiNode ? "★ 默认" : "AI";
                         var st = NodeHistoryStore.GetTenDayStats(histDb, n.Name);
                         aiStack.Children.Add(CreateAiNodeRow(n, roleTag, st.Label, i < realAiNodes.Count - 1));
                     }
@@ -3696,41 +3751,15 @@ namespace CareyClash.App
                 return;
             }
 
-            // TAB 1: 下载代理通道（默认置顶台湾 + Top 5 备选 + 全部机场节点）
-            string defaultTw = GetEffectiveDefaultTaiwanNode();
-            if (!string.IsNullOrEmpty(defaultTw))
-            {
-                var twHdr = new Grid { Margin = new Thickness(6, 4, 2, 6) };
-                twHdr.Children.Add(new TextBlock
-                {
-                    Text = "★ 首选节点 · 下载代理通道（可自由设置）",
-                    FontSize = 11.2,
-                    FontWeight = FontWeights.SemiBold,
-                    Foreground = new SolidColorBrush(ColTextSub),
-                    VerticalAlignment = VerticalAlignment.Center
-                });
-                var btnBestTw = CreatePillActionButton("设当前为首选", false, delegate { if (!string.IsNullOrEmpty(_currentNode)) { _settings.DefaultTaiwanNode = _currentNode; SettingsStore.Save(_settings); RenderNodeList(); ShowModalInfo("已将「" + _currentNode + "」设为首选节点。"); } }, new Thickness(0));
-                btnBestTw.Padding = new Thickness(9, 3, 9, 3);
-                btnBestTw.HorizontalAlignment = HorizontalAlignment.Right;
-                twHdr.Children.Add(btnBestTw);
-                _nodesListStack.Children.Add(twHdr);
-
-                var twCard = CreateIosGroupCard();
-                twCard.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(90, 16, 185, 129));
-                twCard.BorderThickness = new Thickness(1);
-                var twInfo = new ProxyNodeInfo { Name = defaultTw, Delay = GetNodeDelayByName(defaultTw) };
-                var twStats = NodeHistoryStore.GetTenDayStats(histDb, defaultTw);
-                string twSub = string.IsNullOrEmpty(twStats.Label) ? "默认固定配置 · 点此一键切回" : ("默认固定 · " + twStats.Label);
-                twCard.Child = CreateNodeRow(twInfo, "首选节点", twSub, false);
-                _nodesListStack.Children.Add(twCard);
-            }
-
+            string defaultTw = AvailableDownloadDefault();
+            var downloads = ChannelNodes(false);
             // Top 5 Backup Recommendations: Japan > Singapore > US + 10-day stability weight
             List<RecommendedNode> top5ToShow = (_pinnedTop5 != null && _pinnedTop5.Count > 0)
                 ? _pinnedTop5
                 : NodeScorer.BuildTop5FromNodes(_nodes, defaultTw);
 
-            if (top5ToShow != null && top5ToShow.Count > 0)
+            top5ToShow = top5ToShow.FindAll(r => r.Name != defaultTw && downloads.Exists(n => n.Name == r.Name));
+            if (top5ToShow.Count > 0)
             {
                 _nodesListStack.Children.Add(CreateGroupHeader("★ 备选推荐 Top 5（自定义地区排序 · 10日加权）"));
                 var recCard = CreateIosGroupCard();
@@ -3754,24 +3783,17 @@ namespace CareyClash.App
             allCard.Child = allStack;
             _nodesListStack.Children.Add(allCard);
 
-            if (_nodes.Count == 0)
+            if (downloads.Count == 0)
             {
                 allStack.Children.Add(new TextBlock { Text = "暂无节点。请切到「设置」同步双订阅。", FontSize = 12.5, Foreground = new SolidColorBrush(ColTextSub), HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(16, 28, 16, 28) });
                 return;
             }
 
-            var remainingNodes = new List<ProxyNodeInfo>();
-            foreach (var n in _nodes)
+            for (int i = 0; i < downloads.Count; i++)
             {
-                if (NodeScorer.IsInfoNode(n.Name)) continue;
-                if (!string.IsNullOrEmpty(defaultTw) && string.Equals(n.Name, defaultTw, StringComparison.Ordinal)) continue;
-                remainingNodes.Add(n);
-            }
-            for (int i = 0; i < remainingNodes.Count; i++)
-            {
-                var n = remainingNodes[i];
+                var n = downloads[i];
                 var st = NodeHistoryStore.GetTenDayStats(histDb, n.Name);
-                allStack.Children.Add(CreateNodeRow(n, null, st.Label, i < remainingNodes.Count - 1));
+                allStack.Children.Add(CreateNodeRow(n, n.Name == defaultTw ? "★ 默认" : null, st.Label, i < downloads.Count - 1));
             }
         }
 
@@ -3786,6 +3808,7 @@ namespace CareyClash.App
                 Cursor = Cursors.Hand
             };
             row.MouseLeftButtonUp += delegate { SelectAiNodeAsync(captured.Name); };
+            AttachDefaultMenu(row, true, captured.Name);
 
             var inner = new Grid { Margin = new Thickness(14, 0, 14, 0) };
             inner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });
@@ -3842,6 +3865,7 @@ namespace CareyClash.App
                 Cursor = Cursors.Hand
             };
             row.MouseLeftButtonUp += delegate { SelectNodeAsync(captured.Name); };
+            AttachDefaultMenu(row, false, captured.Name);
 
             var inner = new Grid { Margin = new Thickness(14, 0, 14, 0) };
             inner.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(24) });

@@ -152,118 +152,57 @@ namespace CareyClash.App
                 string[] lines = File.ReadAllLines(path, Encoding.UTF8);
 
                 var allNames = new List<string>();
-                var aiNameSet = new HashSet<string>(StringComparer.Ordinal);
-                string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-
-                bool inProxies = false;
-                bool inGroups = false;
-                bool inAiGroup = false;
-                bool inAiProxiesList = false;
-
-                for (int i = 0; i < lines.Length; i++)
+                var aiNames = new HashSet<string>(StringComparer.Ordinal);
+                var downloadNames = new HashSet<string>(StringComparer.Ordinal);
+                HashSet<string> members = null;
+                bool inProxies = false, inGroups = false, inList = false, foundDownload = false;
+                foreach (string raw in lines)
                 {
-                    string raw = lines[i];
                     string trim = raw.Trim();
                     if (trim.Length == 0 || trim.StartsWith("#")) continue;
-
-                    if (raw.Length > 0 && !char.IsWhiteSpace(raw[0]))
+                    if (!char.IsWhiteSpace(raw[0]) && !trim.StartsWith("- "))
                     {
                         inProxies = trim.StartsWith("proxies:");
                         inGroups = trim.StartsWith("proxy-groups:");
-                        inAiGroup = false;
-                        inAiProxiesList = false;
+                        members = null;
                         continue;
                     }
-
                     if (inProxies)
                     {
-                        string nm = ExtractYamlNameField(trim);
-                        if (!string.IsNullOrEmpty(nm) && !NodeScorer.IsInfoNode(nm) && !allNames.Contains(nm)) allNames.Add(nm);
+                        string name = ExtractYamlNameField(trim);
+                        if (NodeScorer.IsRealNode(name, null) && !allNames.Contains(name)) allNames.Add(name);
+                        continue;
                     }
-                    else if (inGroups)
+                    if (!inGroups) continue;
+                    string group = ExtractYamlNameField(trim);
+                    if (group.Length > 0)
                     {
-                        if (trim.StartsWith("- "))
-                        {
-                            string grpNm = ExtractYamlNameField(trim);
-                            if (!string.IsNullOrEmpty(grpNm))
-                            {
-                                inAiGroup = string.Equals(grpNm, aiGroupName, StringComparison.OrdinalIgnoreCase);
-                                inAiProxiesList = false;
-                            }
-                            else if (inAiGroup && inAiProxiesList)
-                            {
-                                string item = trim.Substring(2).Trim().Trim('"', '\'');
-                                if (!string.IsNullOrEmpty(item) && item != "DIRECT" && item != "REJECT" && !string.Equals(item, settings.PrimaryGroupName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    aiNameSet.Add(item);
-                                }
-                            }
-                        }
-                        else if (inAiGroup)
-                        {
-                            if (trim.StartsWith("proxies:"))
-                            {
-                                inAiProxiesList = true;
-                                int lb = trim.IndexOf('[');
-                                int rb = trim.LastIndexOf(']');
-                                if (lb >= 0 && rb > lb)
-                                {
-                                    string inside = trim.Substring(lb + 1, rb - lb - 1);
-                                    foreach (string part in inside.Split(','))
-                                    {
-                                        string item = part.Trim().Trim('"', '\'');
-                                        if (!string.IsNullOrEmpty(item) && item != "DIRECT" && item != "REJECT" && !string.Equals(item, settings.PrimaryGroupName, StringComparison.OrdinalIgnoreCase))
-                                            aiNameSet.Add(item);
-                                    }
-                                    inAiProxiesList = false;
-                                }
-                            }
-                            else if (trim.StartsWith("name:"))
-                            {
-                                string grpNm = ExtractYamlNameField(trim);
-                                inAiGroup = string.Equals(grpNm, aiGroupName, StringComparison.OrdinalIgnoreCase);
-                                inAiProxiesList = false;
-                            }
-                            else if (!trim.StartsWith("-"))
-                            {
-                                inAiProxiesList = false;
-                            }
-                        }
+                        members = group == settings.AiGroupName ? aiNames
+                            : group == settings.PrimaryGroupName ? downloadNames : null;
+                        if (members == downloadNames) foundDownload = true;
+                        inList = false;
                     }
+                    if (members == null) continue;
+                    int key = trim.IndexOf("proxies:", StringComparison.Ordinal);
+                    if (key >= 0)
+                    {
+                        int lb = trim.IndexOf('[', key), rb = trim.LastIndexOf(']');
+                        inList = lb < 0;
+                        if (lb >= 0 && rb > lb)
+                            foreach (var item in ConfigBuilder.SplitFlowYamlItems(trim.Substring(lb + 1, rb - lb - 1)))
+                                members.Add(ConfigBuilder.UnquoteYaml(item));
+                    }
+                    else if (inList && trim.StartsWith("- ")) members.Add(ConfigBuilder.UnquoteYaml(trim.Substring(2).Trim()));
+                    else inList = false;
                 }
-
-                bool singleSubReuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
-                if (singleSubReuse)
+                // Intersect each group's members with real proxies; groups and policy entries cannot be defaults.
+                bool reuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
+                foreach (string name in allNames)
                 {
-                    foreach (string nm in allNames)
-                    {
-                        airportNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                        if (aiNameSet.Count == 0 || aiNameSet.Contains(nm))
-                        {
-                            aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                        }
-                    }
-                }
-                else
-                {
-                    foreach (string nm in allNames)
-                    {
-                        if (aiNameSet.Contains(nm))
-                        {
-                            aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                        }
-                        else
-                        {
-                            airportNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                        }
-                    }
-                }
-                if (aiNodes.Count == 0 && aiNameSet.Count > 0)
-                {
-                    foreach (string nm in aiNameSet)
-                    {
-                        aiNodes.Add(new ProxyNodeInfo { Name = nm, Delay = -1, IsGroup = false });
-                    }
+                    if (downloadNames.Contains(name) || (!foundDownload && (reuse || !aiNames.Contains(name))))
+                        airportNodes.Add(new ProxyNodeInfo { Name = name });
+                    if (aiNames.Contains(name) || (reuse && aiNames.Count == 0))
+                        aiNodes.Add(new ProxyNodeInfo { Name = name });
                 }
             }
             catch { }
@@ -371,6 +310,7 @@ namespace CareyClash.App
                 {
                     string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "path", AppPaths.RuntimeConfigPath } });
                     HttpRequest("PUT", BuildLoopbackUri(settings.ControllerPort, "/configs?force=true"), body, settings.ControllerSecret, 6000);
+                    ApplyLocalDefaults(settings);
                     return;
                 }
                 catch { }
@@ -405,20 +345,11 @@ namespace CareyClash.App
             }
 
             string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-            string target = settings.AiSelectedNode ?? "";
-            if (string.IsNullOrEmpty(target) || string.Equals(target, "REJECT", StringComparison.OrdinalIgnoreCase))
-            {
-                string curAi;
-                var list = FetchAiGroupNodes(settings, out curAi);
-                foreach (var n in list)
-                {
-                    if (!n.IsGroup && n.Name != "REJECT" && n.Name != "DIRECT" && n.Name != settings.PrimaryGroupName)
-                    {
-                        target = n.Name;
-                        break;
-                    }
-                }
-            }
+            string curAi;
+            var list = FetchAiGroupNodes(settings, out curAi);
+            string target = list.Exists(n => n.Name == settings.DefaultAiNode) ? settings.DefaultAiNode
+                : list.Exists(n => n.Name == settings.AiSelectedNode) ? settings.AiSelectedNode
+                : list.Count > 0 ? list[0].Name : "";
             if (!string.IsNullOrEmpty(target))
             {
                 SelectGroupNode(settings, aiGroup, target, true);
@@ -516,7 +447,7 @@ namespace CareyClash.App
             foreach (object itemObj in allList)
             {
                 string name = itemObj != null ? itemObj.ToString() : "";
-                if (string.IsNullOrEmpty(name) || NodeScorer.IsInfoNode(name)) continue;
+                if (!proxies.ContainsKey(name)) continue;
                 var info = new ProxyNodeInfo { Name = name };
                 if (proxies.ContainsKey(name))
                 {
@@ -526,7 +457,7 @@ namespace CareyClash.App
                         if (nd.ContainsKey("type") && nd["type"] != null)
                         {
                             info.Type = nd["type"].ToString();
-                            info.IsGroup = info.Type == "Selector" || info.Type == "URLTest" || info.Type == "Fallback";
+                            info.IsGroup = nd.ContainsKey("all") || !NodeScorer.IsRealNode(name, info.Type);
                         }
                         if (nd.ContainsKey("history"))
                         {
@@ -543,9 +474,29 @@ namespace CareyClash.App
                         }
                     }
                 }
-                result.Add(info);
+                if (!info.IsGroup && !string.IsNullOrEmpty(info.Type)) result.Add(info);
             }
             return result;
+        }
+
+        public void ApplyLocalDefaults(AppSettings settings)
+        {
+            bool guardActive = settings.AiIpGuardEnabled && GetDaemonStatus(settings).AiIpDriftDetected;
+            foreach (bool ai in new[] { true, false })
+            {
+                if (ai && guardActive) continue;
+                string target = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
+                if (string.IsNullOrEmpty(target)) continue;
+                try
+                {
+                    string group, current;
+                    var nodes = FetchGroupNodes(settings, ai ? settings.AiGroupName : settings.PrimaryGroupName,
+                        false, out group, out current);
+                    if (target != current && nodes.Exists(n => n.Name == target))
+                        SwitchGroup(settings, group, target);
+                }
+                catch (Exception ex) { AppendLocalCoreLog("Apply default: " + ex.Message); }
+            }
         }
 
         public void SelectNode(AppSettings settings, string groupName, string nodeName)
@@ -555,13 +506,18 @@ namespace CareyClash.App
 
         public void SelectGroupNode(AppSettings settings, string groupName, string nodeName, bool isAiGroup)
         {
-            string encodedGroup = Uri.EscapeDataString(groupName);
-            string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "name", nodeName } });
-            HttpRequest("PUT", BuildLoopbackUri(settings.ControllerPort, "/proxies/" + encodedGroup), body, settings.ControllerSecret, 3000);
+            SwitchGroup(settings, groupName, nodeName);
             if (isAiGroup) settings.AiSelectedNode = nodeName;
             else settings.LastSelectedNode = nodeName;
             SettingsStore.Save(settings);
             if (!isAiGroup) DismissUnstableAlert(settings);
+        }
+
+        public void SwitchGroup(AppSettings settings, string groupName, string nodeName)
+        {
+            string encodedGroup = Uri.EscapeDataString(groupName);
+            string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "name", nodeName } });
+            HttpRequest("PUT", BuildLoopbackUri(settings.ControllerPort, "/proxies/" + encodedGroup), body, settings.ControllerSecret, 3000);
         }
 
         public int TestNodeDelay(AppSettings settings, string nodeName)
@@ -1508,6 +1464,25 @@ namespace CareyClash.App
                 _localCoreProc.Start();
                 _localCoreProc.BeginOutputReadLine();
                 _localCoreProc.BeginErrorReadLine();
+                if (!string.IsNullOrEmpty(settings.DefaultAiNode) || !string.IsNullOrEmpty(settings.DefaultDownloadNode))
+                {
+                    var started = _localCoreProc;
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        for (int i = 0; i < 32 && started == _localCoreProc; i++)
+                        {
+                            Thread.Sleep(250);
+                            try
+                            {
+                                if (started != _localCoreProc || started.HasExited) return;
+                                HttpRequest("GET", BuildLoopbackUri(settings.ControllerPort, "/version"), null, settings.ControllerSecret, 500);
+                                ApplyLocalDefaults(settings);
+                                return;
+                            }
+                            catch { }
+                        }
+                    });
+                }
             }
         }
 

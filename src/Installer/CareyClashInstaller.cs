@@ -557,6 +557,8 @@ namespace CareyClash.Installer
                     {
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string destPath = Path.Combine(targetDir, entry.FullName.Replace('/', '\\'));
+                        if (string.Equals(Path.GetFullPath(destPath), Path.GetFullPath(Path.Combine(targetDir, "data", "settings.json")), StringComparison.OrdinalIgnoreCase))
+                            continue;
                         string dir = Path.GetDirectoryName(destPath);
                         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                         entry.ExtractToFile(destPath, true);

@@ -479,6 +479,7 @@ namespace CareyClash.Shared
             sb.AppendLine("  - name: CareyProxy");
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
+            PromoteNode(nodeNames, settings.DefaultDownloadNode);
             foreach (string n in nodeNames) sb.AppendLine("      - " + YamlQuote(n));
             sb.AppendLine("      - DIRECT");
 
@@ -672,7 +673,7 @@ namespace CareyClash.Shared
                 if (string.IsNullOrWhiteSpace(n) || n == "DIRECT" || n == "REJECT" || NodeScorer.IsInfoNode(n)) continue;
                 if (seen.Add(n)) candidates.Add(n);
             }
-            string pinnedTw = settings != null ? (settings.DefaultTaiwanNode ?? "") : "";
+            string pinnedTw = settings != null ? (settings.DefaultDownloadNode ?? "") : "";
             candidates.Sort(delegate(string a, string b)
             {
                 int ra = GetRelayOrderRank(a, pinnedTw);
@@ -726,14 +727,8 @@ namespace CareyClash.Shared
 
             string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
 
-            // Put current preferred node first in the list:
-            // If current month == UsQuotaExhaustedMonth, put Singapore first; otherwise put US first!
             var ordered = new List<string>(sourceNodes);
-            bool usExhausted = IsUsQuotaExhaustedThisMonth(settings);
-            ordered.Sort(delegate(string a, string b)
-            {
-                return GetAiOrderRank(a, usExhausted).CompareTo(GetAiOrderRank(b, usExhausted));
-            });
+            PromoteNode(ordered, settings.DefaultAiNode);
 
             sb.AppendLine("  - name: " + YamlQuote(aiGroup));
             sb.AppendLine("    type: select");
@@ -746,29 +741,59 @@ namespace CareyClash.Shared
             sb.AppendLine("      - REJECT");
         }
 
-        public static bool IsUsQuotaExhaustedThisMonth(AppSettings settings)
+        private static void PromoteNode(List<string> nodes, string preferred)
         {
-            if (settings == null || string.IsNullOrEmpty(settings.UsQuotaExhaustedMonth)) return false;
-            string currentYm = DateTime.Now.ToString("yyyy-MM");
-            return string.Equals(currentYm, settings.UsQuotaExhaustedMonth.Trim(), StringComparison.OrdinalIgnoreCase);
+            if (!NodeScorer.IsRealNode(preferred, null)) return;
+            int index = nodes.IndexOf(preferred);
+            if (index <= 0) return;
+            nodes.RemoveAt(index);
+            nodes.Insert(0, preferred);
         }
 
-        private static int GetAiOrderRank(string name, bool usExhausted)
+        // Only reorder members of the selected download group, never a nested group's members.
+        private static void PromoteBlockNode(string[] lines, int start, string preferred)
         {
-            if (usExhausted)
+            if (!NodeScorer.IsRealNode(preferred, null)) return;
+            int indent = lines[start].Length - lines[start].TrimStart().Length;
+            for (int i = start + 1; i < lines.Length; i++)
             {
-                if (NodeScorer.IsSingaporeNode(name)) return 0;
-                if (NodeScorer.IsJapanNode(name)) return 1;
-                if (NodeScorer.IsUsNode(name)) return 2;
-                return 3;
+                string part = lines[i].Trim();
+                if (part.Length == 0 || part.StartsWith("#")) continue;
+                if (lines[i].Length - lines[i].TrimStart().Length <= indent) break;
+                if (!part.StartsWith("proxies:")) continue;
+                if (part.Contains("["))
+                {
+                    lines[i] = PromoteInlineNode(lines[i], preferred);
+                    return;
+                }
+                int first = -1;
+                for (int j = i + 1; j < lines.Length; j++)
+                {
+                    string item = lines[j].Trim();
+                    if (item.Length == 0 || item.StartsWith("#")) continue;
+                    if (!item.StartsWith("- ") || lines[j].Length - lines[j].TrimStart().Length <= indent) break;
+                    if (first < 0) first = j;
+                    if (UnquoteYaml(item.Substring(2).Trim()) != preferred) continue;
+                    string match = lines[j];
+                    Array.Copy(lines, first, lines, first + 1, j - first);
+                    lines[first] = match;
+                    break;
+                }
+                return;
             }
-            else
-            {
-                if (NodeScorer.IsUsNode(name)) return 0;
-                if (NodeScorer.IsSingaporeNode(name)) return 1;
-                if (NodeScorer.IsJapanNode(name)) return 2;
-                return 3;
-            }
+        }
+
+        private static string PromoteInlineNode(string line, string preferred)
+        {
+            int left = line.IndexOf('['), right = line.LastIndexOf(']');
+            if (left < 0 || right <= left) return line;
+            var items = SplitFlowYamlItems(line.Substring(left + 1, right - left - 1));
+            int index = items.FindIndex(delegate(string item) { return UnquoteYaml(item.Trim()) == preferred; });
+            if (index <= 0) return line;
+            string target = items[index];
+            items.RemoveAt(index);
+            items.Insert(0, target);
+            return line.Substring(0, left + 1) + string.Join(", ", items.ToArray()) + line.Substring(right);
         }
 
         private static void AppendInjectedRules(StringBuilder sb, AppSettings settings, string primaryGroup, string aiGroup)
@@ -799,7 +824,7 @@ namespace CareyClash.Shared
                 foreach (string d in blockDomains) sb.AppendLine("  - DOMAIN-SUFFIX," + d + ",REJECT");
             }
 
-            // 3. Module: Video & Heavy Downloads -> Liangxinyun Airport (NEVER burn 200GB Google VPS quota!)
+            // 3. Module: route media and heavy downloads through the download group.
             // Placed BEFORE Google AI rules so YouTube / Chrome downloads stay on Airport!
             if (settings.ModuleVideoAirport)
             {
@@ -1038,12 +1063,17 @@ namespace CareyClash.Shared
 
                 // Sanitize proxy-groups (both flow-style '- { ... proxies: [...] }' and block-style):
                 // 1) Strip fake airport info entries (e.g. '剩余流量：946.6 GB', '套餐到期')
-                // 2) For primary select group with LockTaiwanDefault, promote Taiwan node to index 0 so Mihomo boots directly onto Taiwan
+                // 2) Prefer an explicit download default regardless of region or legacy lock.
                 if (activeListSection == "proxy-groups")
                 {
                     if (t.StartsWith("- {"))
                     {
                         outLine = SanitizeFlowProxyGroupLine(outLine, primaryGroup, settings);
+                    }
+                    else if (t.StartsWith("- name:") && UnquoteYaml(t.Substring(7).Trim()) == primaryGroup &&
+                             mainNodeNames.Contains(settings.DefaultDownloadNode))
+                    {
+                        PromoteBlockNode(lines, i, settings.DefaultDownloadNode);
                     }
                     else if (t.StartsWith("- ") && !t.StartsWith("- name:", StringComparison.OrdinalIgnoreCase))
                     {
@@ -1082,7 +1112,7 @@ namespace CareyClash.Shared
         {
             try
             {
-                var pm = Regex.Match(line, @"(proxies\s*:\s*\[)([^\]]*)(\])");
+                var pm = Regex.Match(line, @"(proxies\s*:\s*\[)(.*)(\])");
                 if (!pm.Success) return line;
 
                 string rawList = pm.Groups[2].Value;
@@ -1105,20 +1135,21 @@ namespace CareyClash.Shared
                     : "";
                 bool isPrimary = !string.IsNullOrEmpty(primaryGroup) && string.Equals(gname, primaryGroup, StringComparison.Ordinal);
 
-                if (isPrimary && settings != null && settings.LockTaiwanDefault)
+                if (isPrimary && NodeScorer.IsRealNode(settings.DefaultDownloadNode, null))
+                {
+                    string list = PromoteInlineNode("[" + string.Join(", ", cleaned.ToArray()) + "]", settings.DefaultDownloadNode);
+                    return line.Substring(0, pm.Groups[2].Index - 1) + list + line.Substring(pm.Index + pm.Length);
+                }
+                if (isPrimary && settings.LockTaiwanDefault)
                 {
                     var twPreferred = new List<string>();
                     var others = new List<string>();
-                    string pinnedTw = settings.DefaultTaiwanNode ?? "";
                     foreach (string it in cleaned)
                     {
                         string unq = UnquoteYaml(it);
                         if (NodeScorer.IsTaiwanNode(unq))
                         {
-                            if (!string.IsNullOrEmpty(pinnedTw) && string.Equals(unq, pinnedTw, StringComparison.Ordinal))
-                                twPreferred.Insert(0, it);
-                            else
-                                twPreferred.Add(it);
+                            twPreferred.Add(it);
                         }
                         else
                         {
@@ -1139,7 +1170,7 @@ namespace CareyClash.Shared
             catch { return line; }
         }
 
-        private static List<string> SplitFlowYamlItems(string raw)
+        internal static List<string> SplitFlowYamlItems(string raw)
         {
             var list = new List<string>();
             if (string.IsNullOrEmpty(raw)) return list;
@@ -1180,7 +1211,8 @@ namespace CareyClash.Shared
             sb.AppendLine("external-controller: 127.0.0.1:" + settings.ControllerPort);
             sb.AppendLine("secret: " + YamlQuote(settings.ControllerSecret));
             sb.AppendLine("profile:");
-            sb.AppendLine("  store-selected: true");
+            sb.AppendLine("  store-selected: " + (string.IsNullOrEmpty(settings.DefaultAiNode) &&
+                string.IsNullOrEmpty(settings.DefaultDownloadNode) ? "true" : "false"));
             sb.AppendLine("  store-fake-ip: true");
             sb.AppendLine("dns:");
             sb.AppendLine("  enable: true");
@@ -1491,7 +1523,7 @@ namespace CareyClash.Shared
             return string.IsNullOrEmpty(s) ? fallback : s;
         }
 
-        private static string UnquoteYaml(string s)
+        internal static string UnquoteYaml(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
             if ((s.StartsWith("\"") && s.EndsWith("\"")) || (s.StartsWith("'") && s.EndsWith("'"))) return s.Substring(1, s.Length - 2);

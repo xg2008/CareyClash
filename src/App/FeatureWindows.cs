@@ -736,7 +736,7 @@ namespace CareyClash.App
                     if (dlg.ShowDialog() == true)
                     {
                         var bundle = new Dictionary<string, string>();
-                        string[] files = new[] { "settings.json", "node_history.json", "habits.json", "traffic_stats.json" };
+                        string[] files = new[] { "settings.json", "node_history.json", "habit_stats.json", "traffic_stats.json" };
                         foreach (string f in files)
                         {
                             string p = Path.Combine(AppPaths.DataDir, f);
@@ -772,7 +772,10 @@ namespace CareyClash.App
                             {
                                 foreach (var kv in bundle)
                                 {
-                                    File.WriteAllText(Path.Combine(AppPaths.DataDir, kv.Key), kv.Value, Encoding.UTF8);
+                                    string file = kv.Key == "habits.json" ? "habit_stats.json" : kv.Key;
+                                    if (file != "settings.json" && file != "node_history.json" &&
+                                        file != "habit_stats.json" && file != "traffic_stats.json") continue;
+                                    File.WriteAllText(Path.Combine(AppPaths.DataDir, file), kv.Value, Encoding.UTF8);
                                 }
                                 restored = true;
                                 ModalTheme.ShowAppleAlert("还原成功", "备份已成功还原，正在重新加载配置。", dark, false);
@@ -801,7 +804,7 @@ namespace CareyClash.App
             var card = new Border { CornerRadius = new CornerRadius(16), Background = new SolidColorBrush(ModalTheme.Card(dark)), Padding = new Thickness(16) };
             card.Child = new TextBlock
             {
-                Text = "CareyClash " + AppSettings.EditionTag + " v" + AppSettings.AppVersion + "\n\n" +
+                Text = "CareyClash " + SettingsStore.Load().EditionLabel() + " v" + AppSettings.AppVersion + "\n\n" +
                        "1. 本软件为基于 MIT 协议发布的免费开源网络代理配置与分流管理工具，不包含也不提供任何网络节点服务。\n\n" +
                        "2. 本软件仅限用于合法的个人科研学习、跨境办公加速与网络稳定性测试。使用过程中请严格遵守所在国家或地区的法律法规，以及第三方平台的服务条款。\n\n" +
                        "3. 本软件按「现状」提供，作者不对任何因用户违规使用、第三方订阅失效或账号风控造成的损失承担责任。",

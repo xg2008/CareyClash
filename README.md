@@ -1,12 +1,20 @@
-# CareyClash v1.02
+# CareyClash · Windows v1.04 公开版
 
 **CareyClash** 是一款跨端（Windows / macOS / Android）轻量级双通道代理客户端，基于 Mihomo (Clash Meta) 内核打造，专为重度 AI 工具使用者（Claude、ChatGPT、Gemini、Cursor、Codex、Antigravity 等）与日常高速上网零泄露分流而设计。
 
-## v1.02 新特性
+## Windows v1.04
+
+规则模式下，外网默认使用 CareyAI。首次导入优先固定新加坡节点。没有新加坡节点或已锁定的节点缺失时，固定通道会阻断，请手动指定可用出口。公开版不含订阅或预设服务器。
+
+CareyRelay 每 20 秒检查中转，依次使用香港、日本、新加坡和台湾。下载组仅使用香港、日本和新加坡节点，优先在同地区避险。每 60 秒探测一次原节点，冷静期满 3 分钟且连续成功 3 次才自动切回。可在首页手动重试。
+
+CareyDesk 透明主题支持实时模糊，面板与工作区相隔 10 像素。Tailscale 和 t3coderelay.com 优先直连。应急端口 29092 仅供经认证的回环和 Tailscale 连接使用。公开版不预置更新仓库，检查更新前可在本地设置文件中填写 GitHubRepo。
+
+## 跨端功能
 
 - **三端协同架构（Windows + macOS + Android）**：Windows 原生 C# WPF 桌面端、macOS 原生桌面端（Arm64）与 Android 移动端统一采用双通道与零泄露设计规范。
 - **零泄露与主权防抢占加固（10 项核心质检）**：
-  - **Windows 防火墙极严断网锁 (Kill-Switch)**：一键阻断非代理出站与公网 IPv6，仅放行 Mihomo、后台守护服务、局域网、DHCP 与 Tailscale，自动备份原策略并支持一键恢复。
+  - **Windows 防火墙极严断网锁 (Kill-Switch)**：一键阻断非代理出站与公网 IPv6，放行 Mihomo、后台守护服务、局域网、DHCP、Tailscale、Fake-IP 网段和 CareyClashTUN 出站，自动备份原策略并支持一键恢复。
   - **一键关闭物理网卡 IPv6（防旁路泄露）**：仅处理物理网卡，不动 Tailscale/TUN 等虚拟接口，支持备份与一键还原。
   - **主权最高优先级防抢占守护**：开启后服务定时锁定 `CareyClashTUN` 路由优先级并反劫持冲突代理，点击断开即立即放行。
   - **7×24 服务器永不休眠模式与 AI 出口 IP 守护**：支持防休眠常驻与 AI 落地出口 IP 锁定检测。
@@ -14,8 +22,8 @@
 
 ## 核心特性
 
-- **AI 代理通道 + 下载代理通道双通道架构**：内置独立分流模块，AI 工具与核心工作流流量自动走纯净 AI 代理通道，视频、软件更新与大文件下载自动走高速下载代理通道，互不干扰、不浪费纯净 IP 流量。
-- **超强稳定性与 Windows 后台守护服务**：独立 `CareyClashService` 后台服务开机优先拉起，支持休眠唤醒自愈、网络接口切换重连、防杀后台守护；节点波动时弹窗问询，绝不擅自切节点导致 AI 会话 IP 漂移。
+- **AI 代理通道 + 下载代理通道双通道架构**：内置独立分流模块，AI 工具与核心工作流流量自动走纯净 AI 代理通道，YouTube 网页与视频流共用固定出口，独立更新源、镜像和文件下载可走下载通道。
+- **超强稳定性与 Windows 后台守护服务**：独立 `CareyClashService` 后台服务开机优先拉起，支持休眠唤醒自愈、网络接口切换重连、防杀后台守护；节点波动时仅在后台对下载通道进行静默避险。
 - **10 项环境质检（含浏览器安全 DNS、IPv6 与 Kill-Switch 一键修复）**：自动检测出口地区、固定节点锁、TUN 虚拟网卡、严格路由防泄露、系统代理冲突、QUIC 屏蔽、后台守护服务、全电脑浏览器安全 DNS (DoH)、物理网卡 IPv6 以及防火墙断网锁状态，支持行内一键修复。
 - **开机累计流量统计**：实时按 `TB / GB / MB` 统计开机至今代理总流量、AI 通道占比与下载通道占比，支持按「全部 / AI通道 / 下载通道 / 直连」查看各来源流量排行。
 - **可视化规则管理（自动拉取网站图标）**：查看、新增、删除和一键切换所有分流规则，自动拉取并本地缓存对应软件与网站图标。
@@ -36,7 +44,7 @@ CareyClash/
 ├── src/
 │   ├── Shared/          # Models.cs, I18n.cs, TrafficStore.cs, ConfigBuilder.cs
 │   ├── Service/         # CareyClashService.cs (Windows 后台守护、主权防抢占与流量采样)
-│   ├── App/             # MainWindow.cs, FeatureWindows.cs, CoreClient.cs, AlertWindow.cs
+│   ├── App/             # MainWindow.cs, FeatureWindows.cs, CoreClient.cs, PanelWindow.cs, DeskGlass.cs, GlassBlur.cs
 │   └── Installer/       # CareyClashInstaller.cs (Apple 风格单文件安装程序)
 ├── android/             # Android 移动端工程与 APK 构建配置
 ├── scripts/             # 编译、打包、Kill-Switch、IPv6 关闭、网卡优化、DoH 关闭与发布脚本

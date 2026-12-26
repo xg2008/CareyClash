@@ -3,11 +3,15 @@ using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
 
+[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.04")]
+
 namespace CareyClash.Shared
 {
     public class AppSettings
     {
-        public const string AppVersion = "1.02";
+        public const string AppVersion = "1.04";
         public const string EditionTag = "公开版";
         public const string DefaultBuiltInSubUrl = "";
         public const string DefaultGoogleSubUrl = "";
@@ -24,7 +28,7 @@ namespace CareyClash.Shared
 
         public string EditionLabel()
         {
-            return IsPrivateEdition || PrivateProfileEnabled ? "私有配置" : EditionTag;
+            return EditionTag;
         }
 
         public string AiSelectedNode { get; set; }
@@ -51,14 +55,15 @@ namespace CareyClash.Shared
         public bool ModuleCnDirect { get; set; }
         public bool ModulePrivacyBlock { get; set; }
 
-        // v1.01 UI & Personalization Settings
+        // UI & Personalization Settings
         public string Language { get; set; }
-        public string ThemeMode { get; set; } // "light" or "dark" (macOS style)
+        public string ThemeMode { get; set; } // "light", "dark", or "glass" (CareyDesk frosted glass default)
+        public bool GlassDefaultApplied { get; set; }
         public bool AutoUpdateEnabled { get; set; }
         public string GitHubRepo { get; set; }
-        public string NodePriorityOrder { get; set; } // e.g. "JP,SG,US,TW,GB,DE,KR"
+        public string NodePriorityOrder { get; set; } // e.g. "HK,JP,SG,TW,US,GB,DE,KR"
 
-        // v1.02 Ultra-Strict Zero-Leak & Always-On Hardening Settings
+        // Ultra-Strict Zero-Leak & Always-On Hardening Settings
         public bool EnableHighAvailRelay { get; set; }
         public bool KillSwitchEnabled { get; set; }
         public bool AiIpGuardEnabled { get; set; }
@@ -69,6 +74,7 @@ namespace CareyClash.Shared
         public int MixedPort { get; set; }
         public int ControllerPort { get; set; }
         public int ServicePort { get; set; }
+        public int EmergencyPort { get; set; }
         public string ControllerSecret { get; set; }
         public string PrimaryGroupName { get; set; }
         public string DefaultTaiwanNode { get; set; }
@@ -111,11 +117,12 @@ namespace CareyClash.Shared
             ModuleCnDirect = true;
             ModulePrivacyBlock = false;
 
-            Language = "en-US";
-            ThemeMode = "light";
+            Language = "zh-CN";
+            ThemeMode = "glass";
+            GlassDefaultApplied = true;
             AutoUpdateEnabled = true;
-            GitHubRepo = "xg2008/CareyClash";
-            NodePriorityOrder = "JP,SG,US,TW,GB,DE,KR";
+            GitHubRepo = "";
+            NodePriorityOrder = "HK,JP,SG,TW,US,GB,DE,KR";
 
             EnableHighAvailRelay = true;
             KillSwitchEnabled = false;
@@ -127,7 +134,8 @@ namespace CareyClash.Shared
             MixedPort = 27890;
             ControllerPort = 29090;
             ServicePort = 29091;
-            ControllerSecret = "careyclash-local-secret";
+            EmergencyPort = 29092;
+            ControllerSecret = Guid.NewGuid().ToString("N");
             PrimaryGroupName = "CareyProxy";
             DefaultTaiwanNode = "";
             LastSelectedNode = "";
@@ -174,12 +182,8 @@ namespace CareyClash.Shared
         public int HealCount { get; set; }
         public string HealthState { get; set; }
         public string LastError { get; set; }
-        public bool IsUnstable { get; set; }
-        public string UnstableMessage { get; set; }
-        public string AlertId { get; set; }
+        public string DownloadRecovery { get; set; }
         public string DefaultTaiwanNode { get; set; }
-        public int DefaultTaiwanDelay { get; set; }
-        public List<RecommendedNode> RecommendedNodes { get; set; }
         public bool AiHealthy { get; set; }
         public string AiExitIp { get; set; }
         public bool AiIpDriftDetected { get; set; }
@@ -200,12 +204,7 @@ namespace CareyClash.Shared
             LastHealReason = "待命";
             HealthState = "idle";
             LastError = "";
-            IsUnstable = false;
-            UnstableMessage = "";
-            AlertId = "";
             DefaultTaiwanNode = "";
-            DefaultTaiwanDelay = -1;
-            RecommendedNodes = new List<RecommendedNode>();
             AiHealthy = true;
             AiExitIp = "--";
             AiIpDriftDetected = false;
@@ -395,6 +394,7 @@ namespace CareyClash.Shared
         public static string ServiceLogPath { get { return Path.Combine(DataDir, "service.log"); } }
         public static string CoreLogPath { get { return Path.Combine(DataDir, "mihomo.log"); } }
         public static string KillSwitchMarkerPath { get { return Path.Combine(DataDir, "killswitch.active"); } }
+        public static string EmergencyTokenPath { get { return Path.Combine(BaseDir, "emergency_token.txt"); } }
         public static string ScriptsDir { get { return Path.Combine(BaseDir, "scripts"); } }
     }
 
@@ -424,15 +424,16 @@ namespace CareyClash.Shared
                             if (obj.MixedPort <= 0) obj.MixedPort = 27890;
                             if (obj.ControllerPort <= 0) obj.ControllerPort = 29090;
                             if (obj.ServicePort <= 0) obj.ServicePort = 29091;
-                            if (string.IsNullOrEmpty(obj.ControllerSecret)) obj.ControllerSecret = "careyclash-local-secret";
+                            if (obj.EmergencyPort <= 0) obj.EmergencyPort = 29092;
+                            if (string.IsNullOrWhiteSpace(obj.ControllerSecret) || !ser.Deserialize<Dictionary<string, object>>(json).ContainsKey("ControllerSecret"))
+                            {
+                                obj.ControllerSecret = Guid.NewGuid().ToString("N");
+                                Save(obj);
+                            }
                             if (string.IsNullOrEmpty(obj.Mode)) obj.Mode = "rule";
                             if (string.IsNullOrEmpty(obj.PrimaryGroupName)) obj.PrimaryGroupName = "CareyProxy";
-                            // Older private installs had both subscriptions and the legacy lock, but no profile flag.
-                            if (!obj.PrivateProfileEnabled && obj.LockTaiwanDefault &&
-                                !string.IsNullOrWhiteSpace(obj.SubscriptionUrl) && !string.IsNullOrWhiteSpace(obj.GoogleLandingSubUrl) &&
-                                !ser.Deserialize<Dictionary<string, object>>(json).ContainsKey("PrivateProfileEnabled"))
-                                obj.PrivateProfileEnabled = true;
-                            obj.GitHubRepo = "xg2008/CareyClash";
+                            obj.PrivateProfileEnabled = false;
+                            obj.LockTaiwanDefault = false;
                             if (string.IsNullOrWhiteSpace(obj.DefaultAiNode)) obj.DefaultAiNode = "";
                             if (string.IsNullOrWhiteSpace(obj.DefaultDownloadNode))
                                 obj.DefaultDownloadNode = obj.DefaultTaiwanNode ?? "";
@@ -441,6 +442,12 @@ namespace CareyClash.Shared
                             if (string.IsNullOrEmpty(obj.TestTargetMode)) obj.TestTargetMode = "cloudflare";
                             if (obj.UsQuotaExhaustedMonth == null) obj.UsQuotaExhaustedMonth = "";
                             if (obj.LockedAiExitIp == null) obj.LockedAiExitIp = "";
+                            if (!obj.GlassDefaultApplied)
+                            {
+                                obj.ThemeMode = "glass";
+                                obj.GlassDefaultApplied = true;
+                            }
+                            if (string.IsNullOrWhiteSpace(obj.ThemeMode)) obj.ThemeMode = "glass";
                             return obj;
                         }
                     }
@@ -449,6 +456,18 @@ namespace CareyClash.Shared
                 var def = new AppSettings();
                 def.RawConfigPath = AppPaths.RawSubscriptionPath;
                 def.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
+                // Publish a complete, per-install controller credential before the UI and service start.
+                if (!File.Exists(AppPaths.SettingsPath))
+                {
+                    string tmp = AppPaths.SettingsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                    try
+                    {
+                        File.WriteAllText(tmp, new JavaScriptSerializer().Serialize(def), System.Text.Encoding.UTF8);
+                        try { File.Move(tmp, AppPaths.SettingsPath); }
+                        catch (IOException) { if (File.Exists(AppPaths.SettingsPath)) return Load(); throw; }
+                    }
+                    finally { if (File.Exists(tmp)) File.Delete(tmp); }
+                }
                 return def;
             }
         }
@@ -718,10 +737,42 @@ namespace CareyClash.Shared
             return false;
         }
 
+        public static bool IsHongKongNode(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return false;
+            return name.Contains("🇭🇰") || name.Contains("香港") ||
+                   name.IndexOf("Hong Kong", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("HongKong", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   ContainsCountryCode(name, "HK");
+        }
+
+        public static int RegionRank(string name)
+        {
+            if (IsHongKongNode(name)) return 0;
+            if (IsJapanNode(name)) return 1;
+            if (IsSingaporeNode(name)) return 2;
+            if (IsTaiwanNode(name)) return 3;
+            return 4;
+        }
+
+        public static bool IsDownloadNode(string name)
+        {
+            return IsRealNode(name, null) && RegionRank(name) < 3;
+        }
+
+        public static string FixedAiNode(AppSettings settings, List<string> nodes)
+        {
+            string pin = string.IsNullOrEmpty(settings.DefaultAiNode) ? settings.AiSelectedNode : settings.DefaultAiNode;
+            if (!string.IsNullOrEmpty(pin)) return nodes.Contains(pin) ? pin : "REJECT";
+            var sg = nodes.FindAll(IsSingaporeNode);
+            sg.Sort(StringComparer.Ordinal);
+            return sg.Count > 0 ? sg[0] : "REJECT";
+        }
+
         public static bool IsTaiwanNode(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            return name.Contains("台湾") || name.Contains("台灣") ||
+            return name.Contains("🇹🇼") || name.Contains("台湾") || name.Contains("台灣") ||
                    name.IndexOf("Taiwan", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    ContainsCountryCode(name, "TW");
         }
@@ -729,7 +780,7 @@ namespace CareyClash.Shared
         public static bool IsJapanNode(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            return name.Contains("日本") || name.Contains("东京") || name.Contains("東京") ||
+            return name.Contains("🇯🇵") || name.Contains("日本") || name.Contains("东京") || name.Contains("東京") ||
                    name.Contains("大阪") || name.IndexOf("Japan", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("Tokyo", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("Osaka", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -739,7 +790,7 @@ namespace CareyClash.Shared
         public static bool IsSingaporeNode(string name)
         {
             if (string.IsNullOrEmpty(name)) return false;
-            return name.Contains("新加坡") || name.Contains("狮城") || name.Contains("獅城") ||
+            return name.Contains("🇸🇬") || name.Contains("新加坡") || name.Contains("狮城") || name.Contains("獅城") ||
                    name.IndexOf("Singapore", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    ContainsCountryCode(name, "SG");
         }
@@ -787,23 +838,12 @@ namespace CareyClash.Shared
 
         public static string GetBackupRegionTag(string name)
         {
-            if (IsJapanNode(name)) return "日本优先";
-            if (IsSingaporeNode(name)) return "新加坡次选";
-            if (IsUsNode(name)) return "美国备选";
-            if (IsTaiwanNode(name)) return "台湾备选";
-            if (IsClaudeFriendly(name)) return "Claude友好";
-            return "普通备选";
+            return IsHongKongNode(name) ? "香港" : IsJapanNode(name) ? "日本" : IsSingaporeNode(name) ? "新加坡" : "其他";
         }
 
         public static int ComputeBackupScore(string name, int currentDelay, NodeReliabilityStats stats)
         {
-            int regionBase;
-            if (!IsClaudeFriendly(name)) regionBase = 5000;
-            else if (IsJapanNode(name)) regionBase = 0;
-            else if (IsSingaporeNode(name)) regionBase = 400;
-            else if (IsUsNode(name)) regionBase = 800;
-            else regionBase = 1400;
-
+            int regionBase = RegionRank(name) * 100000;
             int effectiveDelay = currentDelay > 0 ? currentDelay : 3000;
             if (stats != null && stats.AvgSuccessDelay > 0 && currentDelay > 0)
             {
@@ -857,7 +897,7 @@ namespace CareyClash.Shared
             foreach (var n in nodes)
             {
                 if (n == null || n.IsGroup || string.IsNullOrEmpty(n.Name)) continue;
-                if (n.Name == "DIRECT" || n.Name == "REJECT") continue;
+                if (!IsDownloadNode(n.Name)) continue;
                 if (!string.IsNullOrEmpty(excludeDefaultTaiwanNode) && string.Equals(n.Name, excludeDefaultTaiwanNode, StringComparison.Ordinal))
                     continue;
                 if (n.Delay <= 0) continue;

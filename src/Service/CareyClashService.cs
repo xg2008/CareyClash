@@ -4,7 +4,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
@@ -14,12 +16,65 @@ using CareyClash.Shared;
 
 namespace CareyClash.Service
 {
+    internal sealed class DownloadRecovery
+    {
+        internal enum Action { Wait, FindBackup, Restore }
+        internal string Origin = "", Temporary = "";
+        private string observed = "", preferred = "";
+        private int failed, passed;
+        private double started, nextCheck;
+
+        internal bool MatchesPin(string pin) { return preferred == pin; }
+
+        internal void Switched(string from, string to, string pin, double now)
+        {
+            if (Origin.Length == 0) Origin = from;
+            observed = Temporary = to;
+            preferred = pin;
+            failed = passed = 0;
+            started = now;
+            nextCheck = now + 60;
+        }
+
+        internal Action Tick(string current, string pin, double now, bool manual, Func<string, bool> healthy)
+        {
+            if (current != observed || pin != preferred)
+            {
+                Origin = Temporary = "";
+                observed = current;
+                preferred = pin;
+                failed = passed = 0;
+            }
+            if (Temporary.Length > 0 && (manual || now >= nextCheck))
+            {
+                bool ok = healthy(Origin);
+                if (manual && ok) return Action.Restore;
+                if (!ok) passed = 0;
+                if (now >= nextCheck)
+                {
+                    nextCheck = Math.Max(nextCheck + 60, now + 59);
+                    if (ok) passed++;
+                    if (passed >= 3 && now - started >= 180) return Action.Restore;
+                }
+            }
+            if (manual || (Temporary.Length > 0 && now - started < 180)) return Action.Wait;
+            failed = healthy(current) ? 0 : failed + 1;
+            return failed >= 3 ? Action.FindBackup : Action.Wait;
+        }
+    }
+
     public class CareyClashDaemon : ServiceBase
     {
         private readonly object _coreLock = new object();
         private Process _coreProcess;
         private HttpListener _httpListener;
         private Thread _httpThread;
+        private readonly object _emergencyLock = new object();
+        private HttpListener _emergencyListener;
+        private Thread _emergencyThread;
+        private string _emergencyBoundIp = "";
+        private int _emergencyBoundPort;
+        private string _emergencyToken = "";
         private Timer _watchdogTimer;
         private Timer _habitTimer;
         private Timer _sovereigntyTimer;
@@ -59,7 +114,6 @@ namespace CareyClash.Service
         };
         private volatile bool _shouldRunCore = true;
         private volatile bool _healingInProgress = false;
-        private int _consecutiveFailures = 0;
         private DateTime _lastHealUtc = DateTime.MinValue;
         private string _lastHealTime = "--:--";
         private string _lastHealReason = "待命";
@@ -67,15 +121,9 @@ namespace CareyClash.Service
         private string _healthState = "idle";
         private string _lastError = "";
 
-        private readonly object _alertLock = new object();
-        private bool _isUnstable = false;
-        private string _unstableMessage = "";
-        private string _alertId = "";
-        private int _defaultTaiwanDelay = -1;
         private string _activeAiNode = "";
         private string _activeWifiSsid = "";
         private bool _wifiBypassActive = false;
-        private List<RecommendedNode> _recommendedNodes = new List<RecommendedNode>();
         private readonly Dictionary<string, long> _connLastBytes = new Dictionary<string, long>(StringComparer.Ordinal);
         private volatile bool _aiHealthy = true;
         private string _aiExitIp = "--";
@@ -124,13 +172,16 @@ namespace CareyClash.Service
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
             StartHttpServer();
+            EnsureEmergencyListenerBound();
 
             ThreadPool.QueueUserWorkItem(delegate
             {
                 try
                 {
                     var settings = SettingsStore.Load();
+                    string previousGroup = settings.PrimaryGroupName, previousAi = settings.AiSelectedNode;
                     ConfigBuilder.EnsureBuiltInSubscription(settings);
+                    if (previousGroup != settings.PrimaryGroupName || previousAi != settings.AiSelectedNode) SettingsStore.Save(settings);
                     if (File.Exists(AppPaths.CoreExePath))
                     {
                         _shouldRunCore = true;
@@ -149,7 +200,7 @@ namespace CareyClash.Service
                 }
             });
 
-            _watchdogTimer = new Timer(OnWatchdogTick, null, 20000, 30000);
+            _watchdogTimer = new Timer(OnWatchdogTick, null, 20000, 20000);
             _habitTimer = new Timer(OnHabitSampleTick, null, 45000, 60000);
             _sovereigntyTimer = new Timer(OnSovereigntyTick, null, 5000, 5000);
         }
@@ -169,6 +220,7 @@ namespace CareyClash.Service
             if (_watchdogTimer != null) { _watchdogTimer.Dispose(); _watchdogTimer = null; }
             if (_habitTimer != null) { _habitTimer.Dispose(); _habitTimer = null; }
 
+            StopEmergencyHttpServer();
             StopHttpServer();
             StopCoreInternal();
         }
@@ -195,7 +247,7 @@ namespace CareyClash.Service
             var settings = SettingsStore.Load();
             ThreadPool.QueueUserWorkItem(delegate
             {
-                try { Thread.Sleep(1200); CheckWifiOnDemand(settings); } catch { }
+                try { Thread.Sleep(1200); CheckWifiOnDemand(settings); EnsureEmergencyListenerBound(); } catch { }
             });
             if (settings.AutoHealEnabled) TriggerHealAsync("网络接口变更自愈", 1500);
         }
@@ -226,6 +278,7 @@ namespace CareyClash.Service
                 }
 
                 CheckWifiOnDemand(settings);
+                EnsureEmergencyListenerBound();
                 SampleTrafficStats(settings);
                 CheckNightlyIdleCleanup(settings);
 
@@ -245,26 +298,89 @@ namespace CareyClash.Service
                     ProbeAiChannelAndGuard(settings);
                 }
 
-                if (!ProbeInternetViaProxy(settings))
+                CheckDownloads(settings, false);
+            }
+            catch (Exception ex) { Log("Watchdog tick error: " + ex.Message); }
+        }
+
+        private readonly object _downloadLock = new object();
+        private readonly Stopwatch _uptime = Stopwatch.StartNew();
+        private DownloadRecovery _recovery = new DownloadRecovery();
+        private volatile string _downloadMessage = "";
+        private int _candidateOffset;
+
+        private string CurrentDownload(AppSettings s)
+        {
+            string json = LoopbackHttp("GET", s.ControllerPort, "/proxies/" + Uri.EscapeDataString(s.PrimaryGroupName), null, s.ControllerSecret, 3000);
+            var group = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            return group != null && group.ContainsKey("type") && (string)group["type"] == "Selector" && group.ContainsKey("now")
+                ? Convert.ToString(group["now"]) : "";
+        }
+
+        private static int BackupRank(string node, string origin)
+        {
+            int rank = NodeScorer.RegionRank(node);
+            return rank == NodeScorer.RegionRank(origin) ? 0 : rank + 1;
+        }
+
+        private void CheckDownloads(AppSettings s, bool manual)
+        {
+            if (!Monitor.TryEnter(_downloadLock)) return;
+            try
+            {
+                if (!s.ModuleVideoAirport) { _recovery = new DownloadRecovery(); return; }
+                string group = s.PrimaryGroupName;
+                if (_stopping || !_shouldRunCore || _wifiBypassActive || string.IsNullOrEmpty(group) ||
+                    group == "GLOBAL" || group == s.AiGroupName || !string.Equals(s.Mode, "rule", StringComparison.OrdinalIgnoreCase)) return;
+                string current = CurrentDownload(s);
+                if (string.IsNullOrEmpty(current)) return;
+                var nodes = FetchGroupNodes(s, group);
+                if (nodes.Count == 0) return;
+                if (!nodes.Contains(current)) { _recovery = new DownloadRecovery(); return; }
+                Func<string, bool> healthy = delegate(string node) {
+                    return TestSingleDelay(s, node, "https://cp.cloudflare.com/generate_204") > 0 ||
+                           TestSingleDelay(s, node, "https://www.gstatic.com/generate_204") > 0;
+                };
+                var action = _recovery.Tick(current, s.DefaultDownloadNode, _uptime.Elapsed.TotalSeconds, manual, healthy);
+                if (action == DownloadRecovery.Action.Wait) { _candidateOffset = 0; return; }
+                string target = _recovery.Origin;
+                if (action == DownloadRecovery.Action.FindBackup)
                 {
-                    _consecutiveFailures++;
-                    Log("Proxy 204 probe failed (" + _consecutiveFailures + ")");
-                    if (_consecutiveFailures >= 2)
+                    string origin = target.Length == 0 ? current : target;
+                    var choices = nodes.FindAll(n => n != current && n != origin);
+                    choices.Sort((a, b) => BackupRank(a, origin).CompareTo(BackupRank(b, origin)));
+                    target = "";
+                    for (int i = 0; i < Math.Min(3, choices.Count); ++i)
                     {
-                        if (!string.IsNullOrEmpty(settings.LastSelectedNode))
-                        {
-                            NodeHistoryStore.RecordSingle(settings.LastSelectedNode, 0, false, "watchdog_fail");
-                        }
-                        TriggerHealAsync("检测到节点连接不稳定", 100);
+                        string candidate = choices[_candidateOffset++ % choices.Count];
+                        if (healthy(candidate)) { target = candidate; break; }
                     }
+                }
+                var latest = SettingsStore.Load();
+                if (!nodes.Contains(target) || latest.PrimaryGroupName != group || latest.AiGroupName == group ||
+                    latest.DefaultDownloadNode != s.DefaultDownloadNode || latest.LastSelectedNode != s.LastSelectedNode ||
+                    !latest.ModuleVideoAirport || latest.Mode != s.Mode || (!manual && !latest.AutoHealEnabled) || _stopping || !_shouldRunCore ||
+                    _wifiBypassActive || CurrentDownload(s) != current) return;
+                SelectProxyInMihomo(s, group, target);
+                if (CurrentDownload(s) != target) return;
+                _candidateOffset = 0;
+                if (action == DownloadRecovery.Action.Restore)
+                {
+                    _recovery = new DownloadRecovery();
+                    RecordHeal("下载通道已恢复至 " + target);
                 }
                 else
                 {
-                    _consecutiveFailures = 0;
-                    ClearUnstableAlert();
+                    _recovery.Switched(current, target, s.DefaultDownloadNode, _uptime.Elapsed.TotalSeconds);
+                    RecordHeal("下载临时避险至 " + target);
                 }
             }
-            catch (Exception ex) { Log("Watchdog tick error: " + ex.Message); }
+            catch (Exception ex) { Log("Download probe: " + ex.Message); }
+            finally
+            {
+                _downloadMessage = _recovery.Temporary.Length == 0 ? "" : "下载临时避险  " + _recovery.Origin + " → " + _recovery.Temporary;
+                Monitor.Exit(_downloadLock);
+            }
         }
 
         private void TriggerHealAsync(string reason, int delayMs)
@@ -289,32 +405,19 @@ namespace CareyClash.Service
                     {
                         StartCoreInternal(settings);
                         WaitForControllerReady(settings, 8000);
+                        ApplyConfiguredDefaults(settings);
                     }
-
-                    ApplyConfiguredDefaults(settings);
-                    FlushMihomoConnections(settings);
-                    Thread.Sleep(600);
 
                     if (ProbeInternetViaProxy(settings))
                     {
-                        _consecutiveFailures = 0;
-                        ClearUnstableAlert();
                         RecordHeal(reason);
                         _healthState = "ok";
                         return;
                     }
 
-                    Log("Node remains unstable after socket flush. Measuring Top 5 recommended nodes (JP > SG > US + 10d history)...");
-                    var top5 = BuildTop5Recommendations(settings);
-                    lock (_alertLock)
-                    {
-                        _isUnstable = true;
-                        _unstableMessage = "当前锁定节点出现波动或断流，未擅自切换。已按自定义地区排序并结合近 10 日稳定性加权筛出 Top 5：";
-                        _alertId = DateTime.UtcNow.Ticks.ToString();
-                        _recommendedNodes = top5;
-                    }
-                    RecordHeal("已生成推荐节点待确认");
-                    _healthState = "unstable";
+                    Log("Route probe fluctuated. Background monitoring continues.");
+                    RecordHeal("后台静默避险监测中");
+                    _healthState = "ok";
                 }
                 catch (Exception ex)
                 {
@@ -326,12 +429,16 @@ namespace CareyClash.Service
             });
         }
 
-        private void ClearUnstableAlert()
+        private bool ResumeTemporary(AppSettings s)
         {
-            lock (_alertLock)
+            lock (_downloadLock)
             {
-                _isUnstable = false;
-                _unstableMessage = "";
+                string temp = _recovery.Temporary;
+                if (!s.ModuleVideoAirport || temp.Length == 0 || !_recovery.MatchesPin(s.DefaultDownloadNode) ||
+                    s.PrimaryGroupName == s.AiGroupName || s.PrimaryGroupName == "GLOBAL" ||
+                    !FetchGroupNodes(s, s.PrimaryGroupName).Contains(temp)) return false;
+                SelectProxyInMihomo(s, s.PrimaryGroupName, temp);
+                return true;
             }
         }
 
@@ -340,7 +447,12 @@ namespace CareyClash.Service
             // A hot reload can restore cached choices. Reapply only explicitly configured defaults.
             foreach (bool ai in new[] { true, false })
             {
-                if (ai && _aiIpDriftDetected) continue;
+                if (ai && _aiIpDriftDetected)
+                {
+                    SelectProxyInMihomo(settings, settings.AiGroupName, "REJECT");
+                    continue;
+                }
+                if (!ai && (settings.PrimaryGroupName == settings.AiGroupName || settings.PrimaryGroupName == "GLOBAL" || ResumeTemporary(settings))) continue;
                 string group = ai ? settings.AiGroupName : settings.PrimaryGroupName;
                 string target = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
                 if (string.IsNullOrEmpty(target)) continue;
@@ -358,164 +470,17 @@ namespace CareyClash.Service
         {
             try
             {
+                if (ResumeTemporary(settings)) return;
                 var candidates = FetchSelectableNodes(settings);
                 if (candidates.Count == 0) return;
 
-                var taiwanNodes = new List<string>();
-                foreach (string n in candidates)
-                {
-                    if (NodeScorer.IsTaiwanNode(n)) taiwanNodes.Add(n);
-                }
-
-                bool hasDefault = candidates.Contains(settings.DefaultDownloadNode);
-                string target;
-                if (hasDefault) target = settings.DefaultDownloadNode;
-                else if (candidates.Contains(settings.LastSelectedNode)) target = settings.LastSelectedNode;
-                else if (settings.LockTaiwanDefault && taiwanNodes.Count > 0)
-                    target = taiwanNodes[0];
-                else
-                    target = candidates[0];
-
+                if (settings.PrimaryGroupName == settings.AiGroupName || settings.PrimaryGroupName == "GLOBAL") return;
+                string target = candidates.Contains(settings.DefaultDownloadNode) ? settings.DefaultDownloadNode :
+                    candidates.Contains(settings.LastSelectedNode) ? settings.LastSelectedNode : candidates[0];
                 SelectProxyInMihomo(settings, settings.PrimaryGroupName, target);
-                int quickDelay = TestSingleDelay(settings, target);
-
-                // Only if the priority Taiwan node failed quick test, fail over in parallel to other Taiwan nodes
-                if (!hasDefault && quickDelay <= 0 && settings.LockTaiwanDefault && taiwanNodes.Count > 1)
-                {
-                    var twDelays = new Dictionary<string, int>(StringComparer.Ordinal);
-                    twDelays[target] = 0;
-                    var others = new List<string>();
-                    foreach (string tw in taiwanNodes)
-                    {
-                        if (!string.Equals(tw, target, StringComparison.Ordinal)) others.Add(tw);
-                    }
-                    int rem = others.Count;
-                    var doneEvt = new ManualResetEvent(false);
-                    var dLock = new object();
-                    foreach (string tw in others)
-                    {
-                        string cap = tw;
-                        ThreadPool.QueueUserWorkItem(delegate
-                        {
-                            try
-                            {
-                                int d = TestSingleDelay(settings, cap);
-                                lock (dLock) { twDelays[cap] = d; }
-                            }
-                            finally { if (Interlocked.Decrement(ref rem) == 0) doneEvt.Set(); }
-                        });
-                    }
-                    doneEvt.WaitOne(4500);
-
-                    string bestTw = target;
-                    int bestDelay = int.MaxValue;
-                    foreach (var kv in twDelays)
-                    {
-                        if (kv.Value > 0 && kv.Value < bestDelay)
-                        {
-                            bestDelay = kv.Value;
-                            bestTw = kv.Key;
-                        }
-                    }
-                    if (!string.Equals(bestTw, target, StringComparison.Ordinal))
-                    {
-                        target = bestTw;
-                        quickDelay = bestDelay;
-                        SelectProxyInMihomo(settings, settings.PrimaryGroupName, target);
-                    }
-                }
-
-                // A fallback is temporary. Never save a stale settings snapshot after a slow probe.
-                _defaultTaiwanDelay = hasDefault && quickDelay > 0 ? quickDelay : -1;
-                if (quickDelay > 0) NodeHistoryStore.RecordSingle(target, quickDelay, true, "fast_boot_tw");
-                Log("Fast-connect active download node: " + target + " (" + quickDelay + "ms)");
-
-                // Stage 2 (Background): after connection is live, quietly benchmark remaining Taiwan nodes for 10d history
-                if (settings.LockTaiwanDefault && taiwanNodes.Count > 1)
-                {
-                    var bgTwNodes = new List<string>(taiwanNodes);
-                    string activeTarget = target;
-                    ThreadPool.QueueUserWorkItem(delegate
-                    {
-                        try
-                        {
-                            Thread.Sleep(5000);
-                            if (_stopping || !IsCoreProcessAlive()) return;
-                            var bgDelays = new Dictionary<string, int>(StringComparer.Ordinal);
-                            foreach (string tw in bgTwNodes)
-                            {
-                                if (string.Equals(tw, activeTarget, StringComparison.Ordinal)) continue;
-                                if (_stopping) return;
-                                bgDelays[tw] = TestSingleDelay(settings, tw);
-                            }
-                            if (bgDelays.Count > 0) NodeHistoryStore.RecordBatch(bgDelays, "bg_boot_tw");
-                        }
-                        catch { }
-                    });
-                }
+                Log("Active download node: " + target);
             }
             catch (Exception ex) { Log("EnsureDefaultDownloadNodeSelected warn: " + ex.Message); }
-        }
-
-        private List<RecommendedNode> BuildTop5Recommendations(AppSettings settings)
-        {
-            var result = new List<RecommendedNode>();
-            try
-            {
-                var names = FetchSelectableNodes(settings);
-                if (names.Count == 0) return result;
-
-                // Prioritize JP/SG/US/TW candidates first and cap batch size to avoid ThreadPool starvation
-                var prioritized = new List<string>();
-                foreach (string nm in names)
-                {
-                    if (NodeScorer.IsJapanNode(nm) || NodeScorer.IsSingaporeNode(nm) || NodeScorer.IsUsNode(nm) || NodeScorer.IsTaiwanNode(nm))
-                        prioritized.Add(nm);
-                }
-                foreach (string nm in names)
-                {
-                    if (prioritized.Count >= 28) break;
-                    if (!prioritized.Contains(nm)) prioritized.Add(nm);
-                }
-                if (prioritized.Count > 28) prioritized = prioritized.GetRange(0, 28);
-
-                var allDelays = new Dictionary<string, int>(StringComparer.Ordinal);
-                var testedNodes = new List<ProxyNodeInfo>();
-                int remaining = prioritized.Count;
-                var doneEvt = new ManualResetEvent(false);
-                var listLock = new object();
-
-                foreach (string nm in prioritized)
-                {
-                    string captured = nm;
-                    ThreadPool.QueueUserWorkItem(delegate
-                    {
-                        try
-                        {
-                            int d = TestSingleDelay(settings, captured);
-                            lock (listLock)
-                            {
-                                allDelays[captured] = d;
-                                testedNodes.Add(new ProxyNodeInfo { Name = captured, Delay = d, IsGroup = false });
-                            }
-                        }
-                        finally { if (Interlocked.Decrement(ref remaining) == 0) doneEvt.Set(); }
-                    });
-                }
-                doneEvt.WaitOne(11000);
-
-                // Persist EVERY test result (including failures/timeouts) for 10-day rolling weight
-                NodeHistoryStore.RecordBatch(allDelays, "alert_sweep");
-
-                if (!string.IsNullOrEmpty(settings.DefaultTaiwanNode) && allDelays.ContainsKey(settings.DefaultTaiwanNode))
-                {
-                    _defaultTaiwanDelay = allDelays[settings.DefaultTaiwanNode];
-                }
-
-                result = NodeScorer.BuildTop5FromNodes(testedNodes, settings.DefaultTaiwanNode);
-            }
-            catch (Exception ex) { Log("BuildTop5Recommendations error: " + ex.Message); }
-            return result;
         }
 
         private void EnsureDefaultAiNodeSelected(AppSettings settings)
@@ -526,9 +491,8 @@ namespace CareyClash.Service
                 var aiNodes = FetchGroupNodes(settings, aiGroup);
                 if (aiNodes.Count == 0) return;
 
-                if (_aiIpDriftDetected) return;
-                string target = aiNodes.Contains(settings.DefaultAiNode) ? settings.DefaultAiNode
-                    : aiNodes.Contains(settings.AiSelectedNode) ? settings.AiSelectedNode : aiNodes[0];
+                if (_aiIpDriftDetected) { SelectProxyInMihomo(settings, aiGroup, "REJECT"); return; }
+                string target = NodeScorer.FixedAiNode(settings, aiNodes);
                 SelectProxyInMihomo(settings, aiGroup, target);
                 _activeAiNode = target;
                 Log("CareyAI node active: " + target);
@@ -647,6 +611,7 @@ namespace CareyClash.Service
             foreach (object item in all)
             {
                 string nm = item != null ? item.ToString() : "";
+                if (targetGroup == settings.PrimaryGroupName && !NodeScorer.IsDownloadNode(nm)) continue;
                 if (!proxies.ContainsKey(nm)) continue;
                 var nd = proxies[nm] as Dictionary<string, object>;
                 if (nd == null || nd.ContainsKey("all") || !nd.ContainsKey("type") ||
@@ -663,12 +628,12 @@ namespace CareyClash.Service
             LoopbackHttp("PUT", settings.ControllerPort, "/proxies/" + enc, body, settings.ControllerSecret, 3000);
         }
 
-        private int TestSingleDelay(AppSettings settings, string nodeName)
+        private int TestSingleDelay(AppSettings settings, string nodeName, string url = null)
         {
             try
             {
                 string enc = Uri.EscapeDataString(nodeName);
-                string probe = Uri.EscapeDataString(NodeScorer.GetProbeUrl(settings));
+                string probe = Uri.EscapeDataString(url ?? NodeScorer.GetProbeUrl(settings));
                 string path = string.Format("/proxies/{0}/delay?timeout=4000&url={1}", enc, probe);
                 string json = LoopbackHttp("GET", settings.ControllerPort, path, null, settings.ControllerSecret, 5000);
                 var d = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
@@ -1422,6 +1387,409 @@ namespace CareyClash.Service
             catch { }
         }
 
+        private string EnsureEmergencyToken()
+        {
+            lock (_emergencyLock)
+            {
+                if (!string.IsNullOrEmpty(_emergencyToken)) return _emergencyToken;
+                // The installer grants ordinary users write access to data/. Keep this secret outside it.
+                string path = AppPaths.EmergencyTokenPath;
+                var acl = new System.Security.AccessControl.FileSecurity();
+                acl.SetSecurityDescriptorSddlForm("D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+                if (File.Exists(path))
+                {
+                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0) return "";
+                    File.SetAccessControl(path, acl);
+                    string existing = File.ReadAllText(path, Encoding.ASCII).Trim();
+                    if (!System.Text.RegularExpressions.Regex.IsMatch(existing, "^[a-f0-9]{64}$")) return "";
+                    return _emergencyToken = existing;
+                }
+                byte[] bytes = new byte[32];
+                using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+                string token = BitConverter.ToString(bytes).Replace("-", "").ToLowerInvariant();
+                using (var file = new FileStream(path, FileMode.CreateNew, System.Security.AccessControl.FileSystemRights.Write,
+                                                 FileShare.None, 4096, FileOptions.None, acl))
+                {
+                    byte[] data = Encoding.ASCII.GetBytes(token);
+                    file.Write(data, 0, data.Length);
+                }
+                return _emergencyToken = token;
+            }
+        }
+
+        private static bool IsTailscaleIpv4(IPAddress addr)
+        {
+            if (addr == null) return false;
+            if (addr.AddressFamily == AddressFamily.InterNetworkV6 && addr.IsIPv4MappedToIPv6)
+                addr = addr.MapToIPv4();
+            if (addr.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = addr.GetAddressBytes();
+            return b.Length == 4 && b[0] == 100 && (b[1] & 0xC0) == 64;
+        }
+
+        private static bool IsTailscaleOrLoopback(IPAddress addr)
+        {
+            if (addr == null) return false;
+            if (IPAddress.IsLoopback(addr)) return true;
+            return IsTailscaleIpv4(addr);
+        }
+
+        private static string FindTailscaleIpv4()
+        {
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up ||
+                        (ni.Name + " " + ni.Description).IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    IPInterfaceProperties props = ni.GetIPProperties();
+                    foreach (UnicastIPAddressInformation ua in props.UnicastAddresses)
+                    {
+                        if (IsTailscaleIpv4(ua.Address))
+                            return ua.Address.ToString();
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private static bool ConstantTimeEquals(string a, string b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= (a[i] ^ b[i]);
+            return diff == 0;
+        }
+
+        private void EnsureEmergencyFirewallRule(int port)
+        {
+            try
+            {
+                string ruleName = "CareyClash-Tailscale-Emergency-" + port;
+                var psi = new ProcessStartInfo();
+                psi.FileName = "cmd.exe";
+                psi.Arguments = "/c netsh advfirewall firewall show rule name=\"" + ruleName + "\" >nul 2>&1 || netsh advfirewall firewall add rule name=\"" + ruleName + "\" dir=in action=allow protocol=TCP localport=" + port + " remoteip=100.64.0.0/10 profile=any";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null) p.WaitForExit(4000);
+                }
+            }
+            catch { }
+        }
+
+        private void EnsureEmergencyListenerBound()
+        {
+            if (_stopping) return;
+            lock (_emergencyLock)
+            {
+                var settings = SettingsStore.Load();
+                int port = settings.EmergencyPort > 0 ? settings.EmergencyPort : 29092;
+                string tsIp = FindTailscaleIpv4();
+                if (_emergencyListener != null && _emergencyListener.IsListening && _emergencyBoundPort == port &&
+                    string.Equals(_emergencyBoundIp, tsIp, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                StopEmergencyHttpServerUnlocked();
+                try { if (string.IsNullOrEmpty(EnsureEmergencyToken())) return; }
+                catch { Log("Emergency listener disabled: restricted token unavailable."); return; }
+                EnsureEmergencyFirewallRule(port);
+
+                try
+                {
+                    var listener = new HttpListener();
+                    listener.Prefixes.Add(string.Format("http://127.0.0.1:{0}/", port));
+                    if (!string.IsNullOrEmpty(tsIp))
+                    {
+                        listener.Prefixes.Add(string.Format("http://{0}:{1}/", tsIp, port));
+                    }
+                    listener.Start();
+                    _emergencyListener = listener;
+                    _emergencyBoundIp = tsIp;
+                    _emergencyBoundPort = port;
+                    _emergencyThread = new Thread(EmergencyHttpLoop);
+                    _emergencyThread.IsBackground = true;
+                    _emergencyThread.Start();
+                    Log("Emergency Tailscale API listening on 127.0.0.1:" + port + (string.IsNullOrEmpty(tsIp) ? " (Tailscale IP pending)" : (" and " + tsIp + ":" + port)));
+                }
+                catch (Exception ex)
+                {
+                    Log("Emergency Tailscale API bind failed: " + ex.Message);
+                }
+            }
+        }
+
+        private void StopEmergencyHttpServer()
+        {
+            lock (_emergencyLock) { StopEmergencyHttpServerUnlocked(); }
+        }
+
+        private void StopEmergencyHttpServerUnlocked()
+        {
+            try
+            {
+                if (_emergencyListener != null)
+                {
+                    _emergencyListener.Stop();
+                    _emergencyListener.Close();
+                    _emergencyListener = null;
+                }
+            }
+            catch { }
+            _emergencyBoundIp = "";
+        }
+
+        private void EmergencyHttpLoop()
+        {
+            while (!_stopping)
+            {
+                HttpListener listener;
+                lock (_emergencyLock) { listener = _emergencyListener; }
+                if (listener == null || !listener.IsListening) break;
+                try
+                {
+                    var ctx = listener.GetContext();
+                    ThreadPool.QueueUserWorkItem(HandleEmergencyContext, ctx);
+                }
+                catch { if (_stopping) break; }
+            }
+        }
+
+        private void HandleEmergencyContext(object state)
+        {
+            var ctx = (HttpListenerContext)state;
+            var ser = new JavaScriptSerializer();
+            ser.MaxJsonLength = 10 * 1024 * 1024;
+            try
+            {
+                IPAddress remoteAddr = (ctx.Request.RemoteEndPoint != null) ? ctx.Request.RemoteEndPoint.Address : null;
+                IPAddress localAddr = ctx.Request.LocalEndPoint == null ? null : ctx.Request.LocalEndPoint.Address;
+                if (!IsTailscaleOrLoopback(remoteAddr) || localAddr == null ||
+                    (IPAddress.IsLoopback(remoteAddr) ? !IPAddress.IsLoopback(localAddr) : localAddr.ToString() != FindTailscaleIpv4()))
+                {
+                    WriteJson(ctx.Response, 403, "{\"error\":\"forbidden_source\"}");
+                    return;
+                }
+
+                string expected = EnsureEmergencyToken();
+                string auth = ctx.Request.Headers["Authorization"] ?? "";
+                string provided = auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? auth.Substring(7).Trim() : "";
+                if (string.IsNullOrEmpty(expected) || !ConstantTimeEquals(provided, expected))
+                {
+                    WriteJson(ctx.Response, 401, "{\"error\":\"unauthorized\"}");
+                    return;
+                }
+
+                string method = (ctx.Request.HttpMethod ?? "GET").ToUpperInvariant();
+                string path = (ctx.Request.Url.AbsolutePath ?? "/").TrimEnd('/').ToLowerInvariant();
+                var settings = SettingsStore.Load();
+
+                if (method == "GET" && path == "/emergency/status")
+                {
+                    string primaryNow = "";
+                    string aiNow = "";
+                    try
+                    {
+                        string json = LoopbackHttp("GET", settings.ControllerPort, "/proxies", null, settings.ControllerSecret, 3000);
+                        var root = ser.Deserialize<Dictionary<string, object>>(json);
+                        var proxies = (root != null && root.ContainsKey("proxies")) ? root["proxies"] as Dictionary<string, object> : null;
+                        if (proxies != null)
+                        {
+                            if (!string.IsNullOrEmpty(settings.PrimaryGroupName) && proxies.ContainsKey(settings.PrimaryGroupName))
+                            {
+                                var g = proxies[settings.PrimaryGroupName] as Dictionary<string, object>;
+                                if (g != null && g.ContainsKey("now")) primaryNow = Convert.ToString(g["now"]);
+                            }
+                            string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+                            if (proxies.ContainsKey(aiGroup))
+                            {
+                                var g = proxies[aiGroup] as Dictionary<string, object>;
+                                if (g != null && g.ContainsKey("now")) aiNow = Convert.ToString(g["now"]);
+                            }
+                        }
+                    }
+                    catch { }
+
+                    WriteJson(ctx.Response, 200, ser.Serialize(new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "coreRunning", IsCoreProcessAlive() },
+                        { "mode", settings.Mode ?? "rule" },
+                        { "tunEnabled", settings.TunEnabled },
+                        { "killSwitchActive", File.Exists(AppPaths.KillSwitchMarkerPath) },
+                        { "tailscaleIp", _emergencyBoundIp ?? "" },
+                        { "primaryGroup", settings.PrimaryGroupName ?? "" },
+                        { "primaryNow", primaryNow },
+                        { "aiGroup", string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName },
+                        { "aiNow", aiNow },
+                        { "healthState", _healthState ?? "" }
+                    }));
+                    return;
+                }
+
+                if (method == "GET" && path == "/emergency/nodes")
+                {
+                    string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+                    var primaryNodes = FetchGroupNodes(settings, settings.PrimaryGroupName);
+                    var aiNodes = FetchGroupNodes(settings, aiGroup);
+                    WriteJson(ctx.Response, 200, ser.Serialize(new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "primaryGroup", settings.PrimaryGroupName ?? "" },
+                        { "primaryNodes", primaryNodes },
+                        { "aiGroup", aiGroup },
+                        { "aiNodes", aiNodes }
+                    }));
+                    return;
+                }
+
+                if (method == "POST" && (path == "/emergency/switch" || path == "/emergency/switch-node"))
+                {
+                    if (ctx.Request.ContentLength64 < 0 || ctx.Request.ContentLength64 > 4096)
+                    {
+                        WriteJson(ctx.Response, 400, "{}");
+                        return;
+                    }
+                    string rawBody = "";
+                    using (var sr = new StreamReader(ctx.Request.InputStream, Encoding.UTF8)) { rawBody = sr.ReadToEnd(); }
+                    var req = ser.Deserialize<Dictionary<string, object>>(rawBody);
+                    string groupReq = (req != null && req.ContainsKey("group") && req["group"] != null) ? req["group"].ToString().Trim() : "";
+                    string nodeReq = (req != null && req.ContainsKey("node") && req["node"] != null) ? req["node"].ToString().Trim() : "";
+                    if (string.IsNullOrEmpty(groupReq) || string.IsNullOrEmpty(nodeReq))
+                    {
+                        WriteJson(ctx.Response, 400, "{\"error\":\"missing_group_or_node\"}");
+                        return;
+                    }
+
+                    string targetGroup = settings.PrimaryGroupName;
+                    if (targetGroup == settings.AiGroupName || targetGroup == "GLOBAL" ||
+                        (groupReq != targetGroup && !string.Equals(groupReq, "primary", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        WriteJson(ctx.Response, 403, "{\"error\":\"download_group_only\"}");
+                        return;
+                    }
+                    var validNodes = FetchGroupNodes(settings, targetGroup);
+                    if (!validNodes.Contains(nodeReq))
+                    {
+                        WriteJson(ctx.Response, 400, "{\"error\":\"node_not_found_in_group\"}");
+                        return;
+                    }
+
+                    lock (_downloadLock)
+                    {
+                        var latest = SettingsStore.Load();
+                        if (latest.PrimaryGroupName != targetGroup || latest.AiGroupName == targetGroup ||
+                            !string.Equals(latest.Mode, "rule", StringComparison.OrdinalIgnoreCase) || _wifiBypassActive ||
+                            string.IsNullOrEmpty(CurrentDownload(settings))) { WriteJson(ctx.Response, 409, "{}"); return; }
+                        SelectProxyInMihomo(settings, targetGroup, nodeReq);
+                        if (CurrentDownload(settings) != nodeReq) { WriteJson(ctx.Response, 409, "{}"); return; }
+                        _recovery = new DownloadRecovery();
+                        _downloadMessage = "";
+                    }
+                    Log("Emergency API switched group [" + targetGroup + "] -> " + nodeReq);
+                    WriteJson(ctx.Response, 200, ser.Serialize(new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "group", targetGroup },
+                        { "node", nodeReq }
+                    }));
+                    return;
+                }
+
+                if (method == "POST" && path == "/emergency/failover")
+                {
+                    // Strictly switches ONLY the regular PrimaryGroupName; NEVER drifts CareyAI!
+                    string targetGroup = settings.PrimaryGroupName;
+                    if (targetGroup == settings.AiGroupName || targetGroup == "GLOBAL")
+                    {
+                        WriteJson(ctx.Response, 403, "{}");
+                        return;
+                    }
+                    var candidates = FetchGroupNodes(settings, targetGroup);
+                    string currentNow = "";
+                    try
+                    {
+                        string json = LoopbackHttp("GET", settings.ControllerPort, "/proxies/" + Uri.EscapeDataString(targetGroup), null, settings.ControllerSecret, 3000);
+                        var g = ser.Deserialize<Dictionary<string, object>>(json);
+                        if (g != null && g.ContainsKey("now")) currentNow = Convert.ToString(g["now"]);
+                    }
+                    catch { }
+
+                    string bestNode = "";
+                    int bestDelay = int.MaxValue;
+                    int tested = 0;
+                    candidates.Sort((a, b) => BackupRank(a, currentNow).CompareTo(BackupRank(b, currentNow)));
+                    foreach (string cand in candidates)
+                    {
+                        if (string.Equals(cand, currentNow, StringComparison.Ordinal)) continue;
+                        if (bestNode.Length > 0 && BackupRank(cand, currentNow) > BackupRank(bestNode, currentNow)) break;
+                        if (++tested > 12) break;
+                        int d = TestSingleDelay(settings, cand);
+                        if (d > 0 && d < bestDelay)
+                        {
+                            bestDelay = d;
+                            bestNode = cand;
+                        }
+                    }
+
+                    if (string.IsNullOrEmpty(bestNode))
+                    {
+                        WriteJson(ctx.Response, 503, ser.Serialize(new Dictionary<string, object>
+                        {
+                            { "ok", false },
+                            { "error", "no_healthy_backup_node" },
+                            { "group", targetGroup ?? "" },
+                            { "previous", currentNow }
+                        }));
+                        return;
+                    }
+
+                    lock (_downloadLock)
+                    {
+                        var latest = SettingsStore.Load();
+                        if (!candidates.Contains(currentNow) || CurrentDownload(settings) != currentNow ||
+                            latest.DefaultDownloadNode != settings.DefaultDownloadNode || latest.PrimaryGroupName != targetGroup ||
+                            latest.AiGroupName == targetGroup || _wifiBypassActive || !string.Equals(latest.Mode, "rule", StringComparison.OrdinalIgnoreCase))
+                        {
+                            WriteJson(ctx.Response, 409, "{}");
+                            return;
+                        }
+                        SelectProxyInMihomo(settings, targetGroup, bestNode);
+                        if (CurrentDownload(settings) != bestNode) { WriteJson(ctx.Response, 409, "{}"); return; }
+                        if (bestNode == _recovery.Origin) { _recovery = new DownloadRecovery(); _downloadMessage = ""; }
+                        else
+                        {
+                            _recovery.Switched(currentNow, bestNode, settings.DefaultDownloadNode, _uptime.Elapsed.TotalSeconds);
+                            _downloadMessage = "下载临时避险  " + _recovery.Origin + " → " + bestNode;
+                        }
+                    }
+                    Log("Emergency failover switched [" + targetGroup + "] " + currentNow + " -> " + bestNode + " (" + bestDelay + "ms)");
+                    WriteJson(ctx.Response, 200, ser.Serialize(new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "group", targetGroup ?? "" },
+                        { "previous", currentNow },
+                        { "node", bestNode },
+                        { "delayMs", bestDelay }
+                    }));
+                    return;
+                }
+
+                WriteJson(ctx.Response, 404, "{\"error\":\"not_found\"}");
+            }
+            catch (Exception ex)
+            {
+                Log("Emergency API error: " + ex.Message);
+                try { WriteJson(ctx.Response, 500, ser.Serialize(new Dictionary<string, string> { { "error", ex.Message } })); }
+                catch { }
+            }
+        }
+
         private void HttpLoop()
         {
             while (!_stopping && _httpListener != null && _httpListener.IsListening)
@@ -1461,10 +1829,9 @@ namespace CareyClash.Service
                     st.LastHealTime = _lastHealTime;
                     st.LastHealReason = _lastHealReason;
                     st.HealCount = _healCount;
+                    st.DownloadRecovery = _downloadMessage;
                     st.HealthState = st.CoreRunning ? _healthState : "stopped";
                     st.LastError = _lastError;
-                    st.DefaultTaiwanNode = settings.DefaultTaiwanNode;
-                    st.DefaultTaiwanDelay = _defaultTaiwanDelay;
                     st.AiHealthy = _aiHealthy;
                     st.AiExitIp = _aiExitIp;
                     st.AiIpDriftDetected = _aiIpDriftDetected;
@@ -1472,30 +1839,16 @@ namespace CareyClash.Service
                     st.KillSwitchActive = File.Exists(AppPaths.KillSwitchMarkerPath);
                     st.LastTakeoverReason = _lastTakeoverReason;
                     st.TakeoverCount = _takeoverCount;
-                    lock (_alertLock)
-                    {
-                        st.IsUnstable = _isUnstable;
-                        st.UnstableMessage = _unstableMessage;
-                        st.AlertId = _alertId;
-                        st.RecommendedNodes = new List<RecommendedNode>(_recommendedNodes);
-                    }
                     WriteJson(ctx.Response, 200, ser.Serialize(st));
-                    return;
-                }
-
-                if (path == "/dismiss_alert")
-                {
-                    ClearUnstableAlert();
-                    _consecutiveFailures = 0;
-                    _healthState = "ok";
-                    WriteJson(ctx.Response, 200, "{\"ok\":true}");
                     return;
                 }
 
                 if (path == "/start")
                 {
                     _shouldRunCore = true;
+                    string previousGroup = settings.PrimaryGroupName, previousAi = settings.AiSelectedNode;
                     ConfigBuilder.EnsureBuiltInSubscription(settings);
+                    if (previousGroup != settings.PrimaryGroupName || previousAi != settings.AiSelectedNode) SettingsStore.Save(settings);
                     StartCoreInternal(settings);
                     var bgSettings = settings;
                     ThreadPool.QueueUserWorkItem(delegate
@@ -1518,7 +1871,6 @@ namespace CareyClash.Service
                 {
                     _shouldRunCore = false;
                     StopCoreInternal();
-                    ClearUnstableAlert();
                     _healthState = "stopped";
                     WriteJson(ctx.Response, 200, "{\"ok\":true}");
                     return;
@@ -1613,6 +1965,13 @@ namespace CareyClash.Service
                         catch { }
                     });
                     WriteJson(ctx.Response, 200, "{\"ok\":true}");
+                    return;
+                }
+
+                if (path == "/retry_download" && ctx.Request.HttpMethod == "POST")
+                {
+                    ThreadPool.QueueUserWorkItem(delegate { CheckDownloads(SettingsStore.Load(), true); });
+                    WriteJson(ctx.Response, 200, "{}");
                     return;
                 }
 

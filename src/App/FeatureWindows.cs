@@ -494,8 +494,8 @@ namespace CareyClash.App
                     }
                 }
 
-                string[] builtInAi = new[] { "claude.ai", "gemini.google.com", "chatgpt.com", "openai.com", "antigravity.google", "cursor.com", "perplexity.ai", "grok.com", "github.com" };
-                string[] builtInDl = new[] { "youtube.com", "netflix.com", "tiktok.com", "storage.googleapis.com", "docker.io", "steamcontent.com" };
+                string[] builtInAi = new[] { "claude.ai", "gemini.google.com", "chatgpt.com", "openai.com", "antigravity.google", "cursor.com", "perplexity.ai", "grok.com", "github.com", "youtube.com", "googlevideo.com", "ytimg.com", "netflix.com", "tiktok.com", "docker.io" };
+                var builtInDl = settings.ModuleVideoAirport ? ConfigBuilder.DownloadHosts : new string[0];
                 string[] builtInCn = new[] { "baidu.com", "qq.com", "taobao.com", "bilibili.com", "jd.com", "feishu.cn" };
 
                 foreach (string d in builtInAi) if (seen.Add(d)) rows.Add(new RuleRowItem { Domain = d, Target = "{AI}", IsCustom = false });
@@ -627,7 +627,7 @@ namespace CareyClash.App
 
             string[,] modes = new string[,]
             {
-                { "rule", "规则模式（推荐）", "AI 走纯净通道、视频下载走高速通道、国内直连" },
+                { "rule", "规则模式（推荐）", "外网默认走固定出口，专用下载可临时切换" },
                 { "global", "全局模式", "全部流量统一经由当前选定代理节点发出" },
                 { "direct", "直连模式", "暂停分流，所有网站直接走本地宽带" }
             };
@@ -825,7 +825,7 @@ namespace CareyClash.App
             var win = ModalTheme.CreateSheetWindow("自定义节点地区排序优先级", 360, 420, dark, out body);
 
             var list = new List<string>();
-            foreach (string s in (currentOrder ?? "JP,SG,US,TW,GB,DE,KR").Split(','))
+            foreach (string s in (currentOrder ?? "HK,JP,SG,TW,US,GB,DE,KR").Split(','))
             {
                 string t = s.Trim().ToUpperInvariant();
                 if (!string.IsNullOrEmpty(t) && !list.Contains(t)) list.Add(t);
@@ -833,7 +833,7 @@ namespace CareyClash.App
 
             var names = new Dictionary<string, string>
             {
-                { "JP", "🇯🇵 日本 (JP)" }, { "SG", "🇸🇬 新加坡 (SG)" }, { "US", "🇺🇸 美国 (US)" },
+                { "HK", "🇭🇰 香港 (HK)" }, { "JP", "🇯🇵 日本 (JP)" }, { "SG", "🇸🇬 新加坡 (SG)" }, { "US", "🇺🇸 美国 (US)" },
                 { "TW", "🇹🇼 台湾 (TW)" }, { "GB", "🇬🇧 英国 (GB)" }, { "DE", "🇩🇪 德国 (DE)" }, { "KR", "🇰🇷 韩国 (KR)" }
             };
 

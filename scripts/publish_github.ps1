@@ -1,9 +1,10 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
-$RepoName = "xg2008/CareyClash"
-$VersionTag = "v1.02"
+$RepoName = $env:GITHUB_REPOSITORY
+if ($RepoName -notmatch '^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$') { throw "Set GITHUB_REPOSITORY to owner/repository before publishing." }
+$VersionTag = "v1.04"
 $GitHost = "github.com"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -42,20 +43,6 @@ if (Test-Path $localRulesPath) {
 if (-not (Test-Path (Join-Path $RootDir ".git"))) {
     git init
     git branch -M main
-}
-
-# Ensure Git author identity exists locally so commit never fails on fresh Windows machines
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-$gitUser = (git config user.name 2>$null)
-$gitEmail = (git config user.email 2>$null)
-if ([string]::IsNullOrWhiteSpace($gitUser)) {
-    git config user.name "xg2008"
-    Write-Host "[INFO] Set local git user.name = xg2008" -ForegroundColor Yellow
-}
-if ([string]::IsNullOrWhiteSpace($gitEmail)) {
-    git config user.email "xg2008@users.noreply.github.com"
-    Write-Host "[INFO] Set local git user.email = xg2008@users.noreply.github.com" -ForegroundColor Yellow
 }
 
 git add -A
@@ -108,7 +95,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 # Upload built EXE installer to GitHub Release if present and gh CLI is available
-$exePath = Join-Path $RootDir "release\CareyClash_OpenSource_v1.02_Setup.exe"
+$exePath = Join-Path $RootDir "release\CareyClash_OpenSource_v1.04_Setup.exe"
 if ((Test-Path $exePath) -and (Get-Command gh -ErrorAction SilentlyContinue)) {
     Write-Host "[3/3] Publishing GitHub Release $VersionTag with installer EXE ..." -ForegroundColor Yellow
     cmd /c "gh release view $VersionTag --repo $RepoName >nul 2>&1"
@@ -118,7 +105,7 @@ if ((Test-Path $exePath) -and (Get-Command gh -ErrorAction SilentlyContinue)) {
         gh release create $VersionTag $exePath --repo $RepoName --title "CareyClash $VersionTag (Open-Source)" --notes "Windows dual-channel proxy client powered by Mihomo (MetaCubeX). Single-file Apple-style installer with bundled Mihomo core."
     }
 }
-$ErrorActionPreference = $prevEap
+
 
 Write-Host ""
 Write-Host "[OK] CareyClash Public $VersionTag uploaded to https://github.com/$RepoName" -ForegroundColor Green

@@ -1,7 +1,7 @@
 import Foundation
 
 public struct AppSettings: Codable, Equatable {
-    public static let appVersion = "1.02"
+    public static let appVersion = "1.04"
     public static let editionTag = "公开版"
     public static let isPrivateEdition = false
     public static let defaultBuiltInSubUrl = ""
@@ -56,12 +56,12 @@ public struct AppSettings: Codable, Equatable {
 
     // v1.01 UI & Personalization
     public var language: String = "en-US"
-    public var themeMode: String = "light"
+    public var themeMode: String = "glass"
     public var autoUpdateEnabled: Bool = true
     public var gitHubRepo: String = "xg2008/CareyClash"
-    public var nodePriorityOrder: String = "JP,SG,US,TW,GB,DE,KR"
+    public var nodePriorityOrder: String = "HK,JP,SG,TW,US,GB,DE,KR"
 
-    // v1.02 Zero-Leak & 7x24 Hardening + Sovereignty Priority
+    // v1.03 Zero-Leak & 7x24 Hardening + Sovereignty Priority
     public var enableHighAvailRelay: Bool = true
     public var killSwitchEnabled: Bool = false
     public var aiIpGuardEnabled: Bool = false
@@ -276,6 +276,7 @@ public struct DaemonStatus: Codable, Equatable {
     public var lastHealTime: String = "--:--"
     public var lastHealReason: String = "待命"
     public var healCount: Int = 0
+    public var downloadRecovery: String?
     public var healthState: String = "idle"
     public var lastError: String = ""
     public var isUnstable: Bool = false
@@ -285,7 +286,7 @@ public struct DaemonStatus: Codable, Equatable {
     public var defaultTaiwanDelay: Int = -1
     public var recommendedNodes: [RecommendedNode] = []
 
-    // v1.02 Dual-Probe, AI IP Guard & Sovereignty Priority Status
+    // v1.03 Dual-Probe, AI IP Guard & Sovereignty Priority Status
     public var aiHealthy: Bool = true
     public var aiExitIp: String = "--"
     public var aiIpDriftDetected: Bool = false
@@ -871,6 +872,13 @@ public enum NodeScorer {
             containsCountryCode(name, code: "JP")
     }
 
+    public static func isHongKongNode(_ name: String) -> Bool {
+        name.contains("香港") ||
+            name.localizedCaseInsensitiveContains("Hong Kong") ||
+            name.localizedCaseInsensitiveContains("HongKong") ||
+            containsCountryCode(name, code: "HK")
+    }
+
     public static func isSingaporeNode(_ name: String) -> Bool {
         name.contains("新加坡") || name.contains("狮城") || name.contains("獅城") ||
             name.localizedCaseInsensitiveContains("Singapore") ||
@@ -908,6 +916,7 @@ public enum NodeScorer {
     }
 
     public static func detectRegionCode(_ name: String) -> String? {
+        if isHongKongNode(name) { return "HK" }
         if isJapanNode(name) { return "JP" }
         if isSingaporeNode(name) { return "SG" }
         if isUsNode(name) { return "US" }

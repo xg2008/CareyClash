@@ -175,6 +175,10 @@ final class CoreClient {
         restoreLocalDefaults(s)
     }
 
+    func retryDownload(_ settings: AppSettings) {
+        _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/retry_download", body: "{}", secret: nil, timeoutSec: 3)
+    }
+
     func triggerHeal(_ settings: AppSettings) {
         let st = getDaemonStatus(settings)
         if st.serviceReachable {
@@ -373,6 +377,11 @@ final class CoreClient {
             _ = putNode(settings, group: dl.activeGroup, name: settings.defaultDownloadNode)
         }
         let names = fetchAiGroupNodes(settings).nodes.map(\.name)
+        let pin = settings.defaultAiNode.isEmpty ? settings.aiSelectedNode : settings.defaultAiNode
+        if !pin.isEmpty && !names.contains(pin) {
+            _ = putNode(settings, group: settings.aiGroupName, name: "REJECT")
+            return
+        }
         let target = names.contains(settings.defaultAiNode) ? settings.defaultAiNode :
             (settings.aiIpGuardEnabled ? (names.contains(settings.aiSelectedNode) ? settings.aiSelectedNode : names.first) : nil)
         if let target {
@@ -489,7 +498,7 @@ final class CoreClient {
             res.exitRegion = primary.loc
             res.regionAllowedForClaude = isClaudeAllowedCountry(primary.loc)
         } else {
-            let fb = fetchTraceField(settings: settings, host: "www.cloudflare.com", path: "/cdn-cgi/trace")
+            let fb = fetchTraceField(settings: settings, host: "cloudflare.com", path: "/cdn-cgi/trace")
             res.exitIp = fb.ip
             res.exitRegion = fb.loc
             res.regionAllowedForClaude = isClaudeAllowedCountry(fb.loc)
@@ -1080,8 +1089,9 @@ final class CoreClient {
         p.standardError = FileHandle.nullDevice
         do {
             try p.run()
-            p.waitUntilExit()
+            // Read pipe BEFORE waitUntilExit to prevent 64KB kernel pipe deadlock on large `ps` output
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
             return String(data: data, encoding: .utf8)
         } catch {
             return nil

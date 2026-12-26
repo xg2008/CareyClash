@@ -14,6 +14,10 @@ using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.04")]
+
 namespace CareyClash.Installer
 {
     public class InstallerApp : Application
@@ -28,7 +32,7 @@ namespace CareyClash.Installer
 
     public class InstallerWindow : Window
     {
-        private const string AppVersion = "1.02";
+        private const string AppVersion = "1.04";
         private const string EditionTag = "公开版";
 
         private TextBox _txtPath;
@@ -587,7 +591,7 @@ namespace CareyClash.Installer
                     {
                         key.SetValue("DisplayName", "CareyClash v" + AppVersion + " (" + EditionTag + ")");
                         key.SetValue("DisplayVersion", AppVersion);
-                        key.SetValue("Publisher", "Carey (xg2008)");
+                        key.SetValue("Publisher", "CareyClash");
                         key.SetValue("InstallLocation", installDir);
                         key.SetValue("DisplayIcon", File.Exists(icoPath) ? icoPath : exePath);
                         key.SetValue("UninstallString", "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Stop-Service CareyClashService -Force -EA SilentlyContinue; sc.exe delete CareyClashService; Remove-Item '" + installDir.Replace("'", "''") + "' -Recurse -Force\"");

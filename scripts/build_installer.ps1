@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$NoDesktopCopy
 )
 
@@ -7,7 +7,7 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 $Edition = "OpenSource"
-$Version = "v1.02"
+$Version = "v1.04"
 $SetupName = "CareyClash_${Edition}_${Version}_Setup.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -27,8 +27,7 @@ Write-Host "[1/4] Generating calligraphy C icon & compiling latest binaries ..."
 & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $RootDir "scripts\generate_icon.ps1")
 $iconFile = Join-Path $RootDir "assets\careyclash.ico"
 
-$stageDir = Join-Path $RootDir "release\stage"
-if (Test-Path $stageDir) { Remove-Item $stageDir -Recurse -Force }
+$stageDir = Join-Path $RootDir ("release\stage-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stageDir "assets") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $stageDir "core") -Force | Out-Null
@@ -49,8 +48,14 @@ $appArgs = @(
     "/r:$wpfDir\PresentationCore.dll",
     "/r:$wpfDir\WindowsBase.dll",
     "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
-    "src\App\CoreClient.cs", "src\App\AlertWindow.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
+    "src\App\DeskGlass.cs", "src\App\GlassBlur.cs", "src\App\PanelWindow.cs",
+    "src\App\CoreClient.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
 )
+$appArgs += @("/r:System.Runtime.WindowsRuntime.dll", "/r:System.Runtime.InteropServices.WindowsRuntime.dll",
+    "/r:System.Numerics.dll", "/r:System.Numerics.Vectors.dll", "/r:System.Runtime.dll")
+foreach ($namespace in @("UI", "Foundation", "Graphics", "System")) {
+    $appArgs += "/r:$env:SystemRoot\System32\WinMetadata\Windows.$namespace.winmd"
+}
 $logoPng = Join-Path $RootDir "assets\careyclash_logo.png"
 if (Test-Path $logoPng) { $appArgs = @("/resource:$logoPng,careyclash_logo.png") + $appArgs }
 if (Test-Path $iconFile) { $appArgs = @("/win32icon:$iconFile") + $appArgs }
@@ -66,7 +71,7 @@ $coreExe = Join-Path $RootDir "core\mihomo.exe"
 if (-not (Test-Path $coreExe)) {
     $fallbackCandidates = @(
         (Join-Path (Split-Path -Parent $RootDir) "CareyClash\core\mihomo.exe"),
-        "C:\Program Files\CareyClash\core\mihomo.exe"
+        (Join-Path $env:ProgramFiles "CareyClash\core\mihomo.exe")
     )
     foreach ($cand in $fallbackCandidates) {
         if (Test-Path $cand) {
@@ -97,7 +102,7 @@ foreach ($geoFile in @("geoip.metadb", "Country.mmdb")) {
     $geoCandidates = @(
         (Join-Path $RootDir ("data\" + $geoFile)),
         (Join-Path (Split-Path -Parent $RootDir) ("CareyClash\data\" + $geoFile)),
-        ("C:\Program Files\CareyClash\data\" + $geoFile)
+        (Join-Path $env:ProgramFiles ("CareyClash\data\" + $geoFile))
     )
     foreach ($geoSrc in $geoCandidates) {
         if (Test-Path $geoSrc) {
@@ -133,8 +138,12 @@ if (Test-Path $iconFile) { $instArgs = @("/win32icon:$iconFile") + $instArgs }
 & $csc @instArgs
 if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] Failed to compile Setup EXE" -ForegroundColor Red; exit 1 }
 
+foreach ($exe in "CareyClash.exe","CareyClashService.exe") {
+    Copy-Item -LiteralPath (Join-Path $stageDir $exe) -Destination (Join-Path $RootDir "release") -Force
+}
 # Cleanup temp staging
-Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue
+if ((Split-Path -Parent (Resolve-Path -LiteralPath $stageDir).Path) -ne (Join-Path $RootDir "release")) { throw "Unexpected staging path" }
+Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
 
 # 4. Copy to Desktop for instant access (unless -NoDesktopCopy is passed)

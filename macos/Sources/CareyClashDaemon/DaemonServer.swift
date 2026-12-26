@@ -9,7 +9,12 @@ final class DaemonServer {
     private var running = false
     private let acceptQueue = DispatchQueue(label: "com.careyclash.daemon.http", attributes: .concurrent)
 
-    init(engine: DaemonEngine, port: Int) {
+    let endpoint: EmergencyEndpoint?
+    private let token: String
+
+    init(engine: DaemonEngine, port: Int, endpoint: EmergencyEndpoint? = nil, token: String = "") {
+        self.endpoint = endpoint
+        self.token = token
         self.engine = engine
         self.port = UInt16(clamping: port)
     }
@@ -26,7 +31,13 @@ final class DaemonServer {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let ip = endpoint?.ip ?? "127.0.0.1"
+        addr.sin_addr = in_addr(s_addr: inet_addr(ip))
+        if var index = endpoint?.index, index > 0,
+           setsockopt(serverFd, IPPROTO_IP, IP_BOUND_IF, &index, socklen_t(MemoryLayout<UInt32>.size)) != 0 {
+            close(serverFd); serverFd = -1
+            throw NSError(domain: "CareyClashDaemon", code: Int(errno))
+        }
 
         let bindRes = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
@@ -45,7 +56,7 @@ final class DaemonServer {
         }
 
         running = true
-        engine.log("Control API listening on 127.0.0.1:\(port)")
+        engine.log("Listener active on \(ip):\(port)")
 
         acceptQueue.async { [weak self] in
             self?.acceptLoop()
@@ -71,13 +82,59 @@ final class DaemonServer {
                 }
             }
             if clientFd < 0 {
-                if !running { break }
+                let err = errno
+                if !running || err == EBADF || err == EINVAL || err == ENOTSOCK { break }
+                usleep(50_000)
                 continue
             }
+            let source = String(cString: inet_ntoa(clientAddr.sin_addr))
             acceptQueue.async { [weak self] in
-                self?.handleClient(clientFd)
+                guard let self else { close(clientFd); return }
+                if let endpoint = self.endpoint {
+                    self.handleEmergency(clientFd, source: source, endpoint: endpoint)
+                    return
+                }
+                self.handleClient(clientFd)
             }
         }
+    }
+
+    private func handleEmergency(_ fd: Int32, source: String, endpoint: EmergencyEndpoint) {
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        func reply(_ status: Int, _ object: [String: Any] = [:]) {
+            sendJson(fd, status: status, body: (try? JSONSerialization.data(withJSONObject: object)) ?? Data())
+        }
+        guard endpoint.allows(source) else { reply(403); return }
+        var input = Data(), buf = [UInt8](repeating: 0, count: 2048)
+        let limit = ProcessInfo.processInfo.systemUptime + 4
+        while input.count < 8192 && ProcessInfo.processInfo.systemUptime < limit {
+            let n = recv(fd, &buf, buf.count, 0)
+            guard n > 0 else { return }
+            input.append(contentsOf: buf.prefix(n))
+            guard let boundary = input.range(of: Data("\r\n\r\n".utf8)) else { continue }
+            let lines = String(decoding: input[..<boundary.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
+            let parts = lines[0].split(separator: " ")
+            var headers = [String: String]()
+            for line in lines.dropFirst() {
+                guard let colon = line.firstIndex(of: ":") else { reply(400); return }
+                let key = line[..<colon].lowercased()
+                guard headers[key] == nil, key != "transfer-encoding" else { reply(400); return }
+                headers[key] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            }
+            guard EmergencyEndpoint.matches(headers["authorization"] ?? "", token: token) else { reply(401); return }
+            guard parts.count == 3, let size = Int(headers["content-length"] ?? "0"), (0...4096).contains(size) else { reply(400); return }
+            let data = input[boundary.upperBound...]
+            if data.count < size { continue }
+            guard data.count == size else { reply(400); return }
+            let body = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] ?? [:]
+            let result = engine.emergency(method: String(parts[0]), path: String(parts[1]), body: body)
+            reply(result.0, result.1)
+            return
+        }
+        reply(400)
     }
 
     private func handleClient(_ fd: Int32) {
@@ -126,6 +183,9 @@ final class DaemonServer {
                 let updateIp = rawPath.contains("update=1")
                 engine.apiAiGuardReset(updateLockedIp: updateIp)
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
+            case "retry_download" where parts.first == "POST":
+                engine.apiRetryDownload()
+                sendJson(fd, status: 200, body: Data("{}".utf8))
             case "heal":
                 engine.apiHeal()
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))

@@ -243,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupFloatingPanel() {
         let p = FloatingPanel(
             contentRect: NSRect(x: 0, y: 0, width: 408, height: 752),
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
@@ -252,7 +252,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         p.hasShadow = false
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        p.isMovableByWindowBackground = true
+        // Keep false so AppKit never intercepts SwiftUI button clicks as background drags;
+        // dragging is handled cleanly via the top header bar only.
+        p.isMovableByWindowBackground = false
+        p.hidesOnDeactivate = false
 
         let rootView = MainPanelView(vm: vm) { [weak self] in
             self?.hidePanel()

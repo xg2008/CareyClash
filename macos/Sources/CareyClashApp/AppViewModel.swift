@@ -77,12 +77,14 @@ final class AppViewModel: ObservableObject {
     private let bgQueue = DispatchQueue(label: "com.careyclash.app.bg", attributes: .concurrent)
     private var lastIpFetchKey = ""
     private var ipFetchInFlight = false
+    private let refreshLock = NSLock()
+    private var refreshInFlight = false
     private var lastHandledAlertId = ""
     private var suppressAlertsUntil = Date.distantPast
     private var startupAuditDone = false
 
     var isDark: Bool {
-        settings.themeMode.caseInsensitiveCompare("dark") == .orderedSame
+        settings.themeMode != "light"
     }
 
     init() {
@@ -246,8 +248,21 @@ final class AppViewModel: ObservableObject {
     // MARK: - Refresh State
 
     func refreshStateAsync() {
+        refreshLock.lock()
+        if refreshInFlight {
+            refreshLock.unlock()
+            return
+        }
+        refreshInFlight = true
+        refreshLock.unlock()
+
         bgQueue.async { [weak self] in
             guard let self = self else { return }
+            defer {
+                self.refreshLock.lock()
+                self.refreshInFlight = false
+                self.refreshLock.unlock()
+            }
             let s = self.settings
             let st = self.client.getDaemonStatus(s)
 
@@ -594,15 +609,14 @@ final class AppViewModel: ObservableObject {
     // MARK: - Alert Handling
 
     private func handleUnstableAlertIfNeeded(_ st: DaemonStatus) {
-        guard st.isUnstable, !st.alertId.isEmpty else { return }
-        if st.alertId == lastHandledAlertId { return }
-        if Date() < suppressAlertsUntil { return }
-
+        // Node fluctuation/drop is handled silently by background auto-recovery; never popup recommendation dialogs.
+        guard st.isUnstable else { return }
+        if !st.alertId.isEmpty && st.alertId == lastHandledAlertId { return }
         lastHandledAlertId = st.alertId
-        pinnedTop5 = st.recommendedNodes
-        let twNode = getEffectiveDefaultTaiwanNode()
-        let twDelay = st.defaultTaiwanDelay > 0 ? st.defaultTaiwanDelay : (nodes.first(where: { $0.name == twNode })?.delay ?? -1)
-        onShowUnstableAlert?(st, twNode, twDelay, pinnedTop5)
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.client.dismissUnstableAlert(self.settings)
+        }
     }
 
     func handleAlertChoice(_ choice: String, twNode: String) {

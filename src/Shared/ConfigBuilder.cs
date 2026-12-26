@@ -11,6 +11,19 @@ namespace CareyClash.Shared
 {
     public static class ConfigBuilder
     {
+        public static readonly string[] DownloadHosts =
+        {
+            "dl.google.com", "dl-ssl.google.com", "gvt1.com", "gvt2.com", "redirector.gvt1.com",
+            "release-assets.githubusercontent.com", "objects.githubusercontent.com", "codeload.github.com", "raw.githubusercontent.com",
+            "github-releases.githubusercontent.com", "pkg-containers.githubusercontent.com",
+            "registry.npmjs.org", "files.pythonhosted.org", "ghcr.io",
+            "registry-1.docker.io", "production.cloudflare.docker.com",
+            "static.crates.io", "api.nuget.org", "globalcdn.nuget.org",
+            "download.visualstudio.microsoft.com", "download.microsoft.com", "packages.microsoft.com",
+            "cdn-lfs.huggingface.co", "cdn-lfs.hf.co", "cdn-lfs-eu-1.hf.co", "cdn-lfs-us-1.hf.co", "cas-bridge.xethub.hf.co",
+            "steamcontent.com", "steamstatic.com", "steamcdn-a.akamaihd.net", "steampipe.akamaized.net"
+        };
+
         private static readonly object RuntimeConfigLock = new object();
         public static string DownloadSubscription(string url)
         {
@@ -134,16 +147,18 @@ namespace CareyClash.Shared
                     try { if (File.Exists(AppPaths.GoogleSubPath)) File.Delete(AppPaths.GoogleSubPath); } catch { }
                 }
                 bool hasGoogleFile = hasSecondSubUrl && File.Exists(AppPaths.GoogleSubPath) && new FileInfo(AppPaths.GoogleSubPath).Length > 20;
-                string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
+                if (hasSecondSubUrl && !gOk && !hasGoogleFile)
+                    throw new InvalidOperationException("固定出口订阅暂不可用，保留原配置。");
+                string aiGroupName = "CareyAI";
 
                 int nodeCount = BuildRuntimeConfig(rawContent, settings);
                 SettingsStore.Save(settings);
-                if (gOk || hasGoogleFile)
+                if (gOk)
                     summary = string.Format("双通道配置已更新：下载通道 {0} 节点 + AI 代理通道 ({1})。", nodeCount, aiGroupName);
                 else if (!hasSecondSubUrl)
                     summary = string.Format("单订阅双通道已启用：共 {0} 个节点，AI 代理组 ({1}) 已自动复用全部节点并关闭链式代理防自环，可与下载通道分别锁定不同节点。", nodeCount, aiGroupName);
                 else
-                    summary = string.Format("下载通道已更新 ({0} 节点)，AI 通道订阅拉取失败（{1}），已自动降级为单订阅双通道复用（防自环）。", nodeCount, string.IsNullOrEmpty(gErr) ? "网络超时" : gErr);
+                    summary = string.Format("下载通道已更新 ({0} 节点)，AI 通道订阅拉取失败（{1}），继续使用缓存的固定出口。", nodeCount, string.IsNullOrEmpty(gErr) ? "网络超时" : gErr);
                 return nodeCount;
             }
             catch
@@ -406,8 +421,11 @@ namespace CareyClash.Shared
                 string raw = string.Join("\n", settings.CustomSingleNodes.ToArray());
                 return BuildRuntimeConfig(raw, settings);
             }
-            string minimal = BuildHeaderYaml(settings) +
-                "proxies: []\nproxy-groups:\n  - name: CareyProxy\n    type: select\n    proxies:\n      - DIRECT\nrules:\n  - MATCH,DIRECT\n";
+            var bootstrap = new StringBuilder(BuildHeaderYaml(settings));
+            bootstrap.Append("proxies: []\nproxy-groups:\n  - name: CareyProxy\n    type: select\n    proxies:\n      - REJECT\nrules:\n");
+            AppendDirectRules(bootstrap);
+            string minimal = bootstrap.ToString() +
+                "  - MATCH,REJECT\n";
             File.WriteAllText(AppPaths.RuntimeConfigPath, minimal, Encoding.UTF8);
             settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
             settings.PrimaryGroupName = "CareyProxy";
@@ -453,51 +471,59 @@ namespace CareyClash.Shared
                 throw new Exception("未能识别有效节点。请确认输入的是 Clash YAML 配置、通用订阅链接或节点链接。");
             }
 
-            string primaryGroup = "CareyProxy";
-            var relayCandidates = BuildRelayCandidates(settings, nodeNames);
-            bool useHighAvailRelay = settings.EnableAiChainRelay && settings.EnableHighAvailRelay
-                && HasDedicatedGoogleLandingSubscription(settings) && relayCandidates.Count > 0;
-            string relayTarget = useHighAvailRelay ? "CareyRelay" : primaryGroup;
+            return BuildChannels(settings, "CareyProxy", nodeNames, yamlProxies);
+        }
 
-            List<string> googleProxyBlocks;
-            List<string> googleNodeNames;
-            ExtractGoogleLandingProxies(settings, relayTarget, new HashSet<string>(nodeNames, StringComparer.Ordinal), out googleProxyBlocks, out googleNodeNames);
-            bool emitCareyRelay = useHighAvailRelay && googleNodeNames.Count > 0;
+        private static int BuildChannels(AppSettings settings, string primaryGroup, List<string> nodes, List<string> yamlProxies)
+        {
+            if (nodes.Count == 0) throw new InvalidOperationException("订阅中没有可用节点，已保留原配置。");
+            settings.AiGroupName = "CareyAI";
+            var relay = BuildRelayCandidates(nodes);
+            bool chain = settings.EnableAiChainRelay && HasDedicatedGoogleLandingSubscription(settings);
+            if (settings.EnableAiChainRelay && !string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl) && !chain)
+                throw new InvalidOperationException("固定出口订阅不可用，已保留原配置。");
+            if (chain && relay.Count == 0)
+                throw new InvalidOperationException("没有可用的中转节点，已保留原配置。");
+            bool automatic = chain && settings.EnableHighAvailRelay;
+            string dialer = !chain ? "" : automatic ? "CareyRelay" : relay[0];
+            List<string> landingBlocks, landingNames;
+            ExtractGoogleLandingProxies(settings, dialer, new HashSet<string>(nodes, StringComparer.Ordinal), out landingBlocks, out landingNames);
+            if (!string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl) && landingNames.Count == 0)
+                throw new InvalidOperationException("固定出口订阅不可用，已停止更新，未切换至下载节点。");
 
-            var sb = new StringBuilder();
-            sb.Append(BuildHeaderYaml(settings));
+            string dnsGroup = relay.Count == 0 ? "" : automatic ? "CareyRelay" : "CareyAutoFailover";
+            var sb = new StringBuilder(BuildHeaderYaml(settings, dnsGroup));
             sb.AppendLine("proxies:");
             foreach (string p in yamlProxies) sb.AppendLine(p);
-            foreach (string gp in googleProxyBlocks) sb.AppendLine(gp);
-
-            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-            bool hasAiGroup = googleNodeNames.Count > 0 || nodeNames.Count > 0;
-
+            foreach (string p in landingBlocks) sb.AppendLine(p);
             sb.AppendLine("proxy-groups:");
-            if (emitCareyRelay) AppendCareyRelayGroup(sb, relayCandidates);
-            AppendAiProxyGroup(sb, settings, primaryGroup, googleNodeNames, nodeNames);
-            sb.AppendLine("  - name: CareyProxy");
+            AppendCareyRelayGroup(sb, relay, automatic);
+            AppendAiProxyGroup(sb, settings, landingNames, nodes);
+
+            // The provider's selector may contain DIRECT, nested auto groups or out-of-region nodes.
+            // Only actual download endpoints can ever be selected or restored here.
+            var downloads = relay.FindAll(NodeScorer.IsDownloadNode);
+            PromoteNode(downloads, settings.DefaultDownloadNode);
+            sb.AppendLine("  - name: " + YamlQuote(primaryGroup));
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
-            PromoteNode(nodeNames, settings.DefaultDownloadNode);
-            foreach (string n in nodeNames) sb.AppendLine("      - " + YamlQuote(n));
-            sb.AppendLine("      - DIRECT");
+            foreach (string n in downloads) sb.AppendLine("      - " + YamlQuote(n));
+            if (downloads.Count == 0) sb.AppendLine("      - REJECT");
 
             sb.AppendLine("rules:");
-            AppendInjectedRules(sb, settings, primaryGroup, hasAiGroup ? aiGroupName : primaryGroup);
-            sb.AppendLine("  - DOMAIN-SUFFIX,local,DIRECT");
-            sb.AppendLine("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
-            sb.AppendLine("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
-            sb.AppendLine("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
-            sb.AppendLine("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
-            sb.AppendLine("  - GEOIP,LAN,DIRECT,no-resolve");
-            sb.AppendLine("  - GEOIP,CN,DIRECT");
-            sb.AppendLine("  - MATCH,CareyProxy");
-
+            AppendInjectedRules(sb, settings, primaryGroup, settings.AiGroupName);
+            if (settings.ModuleCnDirect) sb.AppendLine("  - GEOIP,CN,DIRECT");
+            sb.AppendLine("  - MATCH,CareyAI");
             WriteAndValidateRuntimeConfig(sb.ToString());
             settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
+            // Pin the first successful default. Changes to subscription ordering must not move the exit.
+            if (string.IsNullOrEmpty(settings.DefaultAiNode) && string.IsNullOrEmpty(settings.AiSelectedNode))
+            {
+                string initial = NodeScorer.FixedAiNode(settings, landingNames.Count > 0 ? landingNames : nodes);
+                if (initial != "REJECT") settings.AiSelectedNode = initial;
+            }
             settings.PrimaryGroupName = primaryGroup;
-            return nodeNames.Count;
+            return nodes.Count;
         }
 
         private static void ExtractGoogleLandingProxies(
@@ -518,11 +544,12 @@ namespace CareyClash.Shared
             string[] lines = raw.Replace("\r\n", "\n").Split('\n');
             bool inProxies = false;
             var currentBlock = new List<string>();
+            int itemIndent = -1;
 
             for (int i = 0; i < lines.Length; i++)
             {
                 string line = lines[i].TrimEnd();
-                if (line.Length > 0 && !char.IsWhiteSpace(line[0]) && !line.StartsWith("#"))
+                if (line.Length > 0 && !char.IsWhiteSpace(line[0]) && !line.StartsWith("#") && !line.StartsWith("- "))
                 {
                     int cIdx = line.IndexOf(':');
                     if (cIdx > 0)
@@ -542,7 +569,11 @@ namespace CareyClash.Shared
                 string trimmed = line.Trim();
                 if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#")) continue;
 
-                if (trimmed.StartsWith("- "))
+                int indent = line.Length - line.TrimStart().Length;
+                if (itemIndent < 0 && trimmed.StartsWith("- ")) itemIndent = indent;
+                if (itemIndent < 0) continue;
+                line = "  " + line.Substring(Math.Min(line.Length, itemIndent));
+                if (indent == itemIndent && trimmed.StartsWith("- "))
                 {
                     if (currentBlock.Count > 0)
                     {
@@ -572,20 +603,23 @@ namespace CareyClash.Shared
         {
             if (blockLines == null || blockLines.Count == 0) return;
             string firstTrim = blockLines[0].Trim();
+            if (settings.EnableAiChainRelay && blockLines.Exists(l => Regex.IsMatch(l, @"(?i)\bdialer-proxy\s*:")))
+                throw new InvalidOperationException("落地节点已指定中转，无法保证固定链路，已保留原配置。");
 
             // Flow style: - {name: ..., server: ...}
             if (firstTrim.StartsWith("- {") && firstTrim.EndsWith("}"))
             {
-                var m = Regex.Match(firstTrim, @"name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
+                var m = Regex.Match(firstTrim, @"(?<![\w-])name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
                 if (!m.Success) return;
                 string origName = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
                     : (!string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[3].Value.Trim());
+                if (!NodeScorer.IsRealNode(origName, null)) return;
                 string finalName = EnsureUniqueGoogleName(origName, existingNames);
 
                 string line = "  " + firstTrim;
                 if (finalName != origName)
                 {
-                    line = Regex.Replace(line, @"name\s*:\s*(?:""[^""]+""|'[^']+'|[^,}]+)", "name: " + YamlQuote(finalName), RegexOptions.None);
+                    line = Regex.Replace(line, @"(?<![\w-])name\s*:\s*(?:""[^""]+""|'[^']+'|[^,}]+)", "name: " + YamlQuote(finalName), RegexOptions.None);
                 }
                 if (settings.EnableAiChainRelay && !string.IsNullOrEmpty(relayGroup) &&
                     line.IndexOf("dialer-proxy", StringComparison.OrdinalIgnoreCase) < 0)
@@ -623,7 +657,7 @@ namespace CareyClash.Shared
                 }
                 if (t.StartsWith("dialer-proxy:", StringComparison.OrdinalIgnoreCase)) hasDialerProxy = true;
             }
-            if (string.IsNullOrEmpty(extractedName)) return;
+            if (!NodeScorer.IsRealNode(extractedName, null)) return;
 
             string uniqueName = EnsureUniqueGoogleName(extractedName, existingNames);
             var sb = new StringBuilder();
@@ -663,49 +697,31 @@ namespace CareyClash.Shared
             return candidate;
         }
 
-        private static List<string> BuildRelayCandidates(AppSettings settings, List<string> mainNodeNames)
+        private static List<string> BuildRelayCandidates(List<string> nodes)
         {
-            var candidates = new List<string>();
-            if (mainNodeNames == null || mainNodeNames.Count == 0) return candidates;
-            var seen = new HashSet<string>(StringComparer.Ordinal);
-            foreach (string n in mainNodeNames)
-            {
-                if (string.IsNullOrWhiteSpace(n) || n == "DIRECT" || n == "REJECT" || NodeScorer.IsInfoNode(n)) continue;
-                if (seen.Add(n)) candidates.Add(n);
-            }
-            string pinnedTw = settings != null ? (settings.DefaultDownloadNode ?? "") : "";
+            var candidates = nodes.FindAll(n => NodeScorer.IsRealNode(n, null) && NodeScorer.RegionRank(n) < 4);
             candidates.Sort(delegate(string a, string b)
             {
-                int ra = GetRelayOrderRank(a, pinnedTw);
-                int rb = GetRelayOrderRank(b, pinnedTw);
-                if (ra != rb) return ra.CompareTo(rb);
-                return string.Compare(a, b, StringComparison.Ordinal);
+                int order = NodeScorer.RegionRank(a).CompareTo(NodeScorer.RegionRank(b));
+                return order == 0 ? string.CompareOrdinal(a, b) : order;
             });
-            if (candidates.Count > 12) candidates = candidates.GetRange(0, 12);
             return candidates;
         }
 
-        private static int GetRelayOrderRank(string name, string pinnedTw)
-        {
-            if (!string.IsNullOrEmpty(pinnedTw) && string.Equals(name, pinnedTw, StringComparison.Ordinal)) return -1;
-            if (NodeScorer.IsTaiwanNode(name)) return 0;
-            if (NodeScorer.IsJapanNode(name)) return 1;
-            if (NodeScorer.IsSingaporeNode(name)) return 2;
-            return 3;
-        }
-
-        private static void AppendCareyRelayGroup(StringBuilder sb, List<string> relayCandidates)
+        private static void AppendCareyRelayGroup(StringBuilder sb, List<string> relayCandidates, bool relay)
         {
             if (relayCandidates == null || relayCandidates.Count == 0) return;
-            sb.AppendLine("  - name: \"CareyRelay\"");
+            sb.AppendLine("  - name: " + YamlQuote(relay ? "CareyRelay" : "CareyAutoFailover"));
             sb.AppendLine("    type: fallback");
             sb.AppendLine("    url: \"http://cp.cloudflare.com/generate_204\"");
-            sb.AppendLine("    interval: 120");
+            sb.AppendLine("    interval: 20");
+            sb.AppendLine("    timeout: 3000");
+            sb.AppendLine("    lazy: false");
             sb.AppendLine("    proxies:");
             foreach (string n in relayCandidates) sb.AppendLine("      - " + YamlQuote(n));
         }
 
-        private static void AppendAiProxyGroup(StringBuilder sb, AppSettings settings, string primaryGroup, List<string> googleNodeNames, List<string> fallbackMainNodes)
+        private static void AppendAiProxyGroup(StringBuilder sb, AppSettings settings, List<string> googleNodeNames, List<string> fallbackMainNodes)
         {
             bool hasDedicatedAi = googleNodeNames != null && googleNodeNames.Count > 0;
             var sourceNodes = new List<string>();
@@ -719,26 +735,25 @@ namespace CareyClash.Shared
                 // Reuse all valid nodes from the single subscription directly (no dialer-proxy -> zero self-loop)
                 foreach (string n in fallbackMainNodes)
                 {
-                    if (!string.IsNullOrWhiteSpace(n) && !NodeScorer.IsInfoNode(n) && !sourceNodes.Contains(n))
+                    if (NodeScorer.IsRealNode(n, null) && !sourceNodes.Contains(n))
                         sourceNodes.Add(n);
                 }
             }
-            if (sourceNodes.Count == 0) return;
+            if (sourceNodes.Count == 0) throw new InvalidOperationException("没有可用的固定出口。");
 
             string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
 
             var ordered = new List<string>(sourceNodes);
-            PromoteNode(ordered, settings.DefaultAiNode);
+            string pin = NodeScorer.FixedAiNode(settings, ordered);
+            PromoteNode(ordered, pin);
+            bool blocked = !string.IsNullOrEmpty(pin) && !ordered.Contains(pin);
 
             sb.AppendLine("  - name: " + YamlQuote(aiGroup));
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
+            if (blocked) sb.AppendLine("      - REJECT");
             foreach (string gn in ordered) sb.AppendLine("      - " + YamlQuote(gn));
-            if (hasDedicatedAi)
-                sb.AppendLine("      - " + YamlQuote(primaryGroup));
-            else
-                sb.AppendLine("      - DIRECT");
-            sb.AppendLine("      - REJECT");
+            if (!blocked) sb.AppendLine("      - REJECT");
         }
 
         private static void PromoteNode(List<string> nodes, string preferred)
@@ -750,54 +765,9 @@ namespace CareyClash.Shared
             nodes.Insert(0, preferred);
         }
 
-        // Only reorder members of the selected download group, never a nested group's members.
-        private static void PromoteBlockNode(string[] lines, int start, string preferred)
-        {
-            if (!NodeScorer.IsRealNode(preferred, null)) return;
-            int indent = lines[start].Length - lines[start].TrimStart().Length;
-            for (int i = start + 1; i < lines.Length; i++)
-            {
-                string part = lines[i].Trim();
-                if (part.Length == 0 || part.StartsWith("#")) continue;
-                if (lines[i].Length - lines[i].TrimStart().Length <= indent) break;
-                if (!part.StartsWith("proxies:")) continue;
-                if (part.Contains("["))
-                {
-                    lines[i] = PromoteInlineNode(lines[i], preferred);
-                    return;
-                }
-                int first = -1;
-                for (int j = i + 1; j < lines.Length; j++)
-                {
-                    string item = lines[j].Trim();
-                    if (item.Length == 0 || item.StartsWith("#")) continue;
-                    if (!item.StartsWith("- ") || lines[j].Length - lines[j].TrimStart().Length <= indent) break;
-                    if (first < 0) first = j;
-                    if (UnquoteYaml(item.Substring(2).Trim()) != preferred) continue;
-                    string match = lines[j];
-                    Array.Copy(lines, first, lines, first + 1, j - first);
-                    lines[first] = match;
-                    break;
-                }
-                return;
-            }
-        }
-
-        private static string PromoteInlineNode(string line, string preferred)
-        {
-            int left = line.IndexOf('['), right = line.LastIndexOf(']');
-            if (left < 0 || right <= left) return line;
-            var items = SplitFlowYamlItems(line.Substring(left + 1, right - left - 1));
-            int index = items.FindIndex(delegate(string item) { return UnquoteYaml(item.Trim()) == preferred; });
-            if (index <= 0) return line;
-            string target = items[index];
-            items.RemoveAt(index);
-            items.Insert(0, target);
-            return line.Substring(0, left + 1) + string.Join(", ", items.ToArray()) + line.Substring(right);
-        }
-
         private static void AppendInjectedRules(StringBuilder sb, AppSettings settings, string primaryGroup, string aiGroup)
         {
+            AppendDirectRules(sb);
             // 0. Block QUIC UDP 443 to prevent airport UDP blackhole
             if (settings.BlockQuic) sb.AppendLine("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
 
@@ -813,6 +783,7 @@ namespace CareyClash.Shared
                 }
             }
 
+            sb.AppendLine("  - DOMAIN,speed.cloudflare.com," + primaryGroup); // Download IP diagnostic
             // 2. Module: Privacy & Telemetry Block (Shadowrocket Module #5)
             if (settings.ModulePrivacyBlock)
             {
@@ -824,24 +795,18 @@ namespace CareyClash.Shared
                 foreach (string d in blockDomains) sb.AppendLine("  - DOMAIN-SUFFIX," + d + ",REJECT");
             }
 
-            // 3. Module: route media and heavy downloads through the download group.
-            // Placed BEFORE Google AI rules so YouTube / Chrome downloads stay on Airport!
+            // 3. Module: route dedicated downloads through the download group.
+            // Only dedicated file hosts may follow automatic download failover.
             if (settings.ModuleVideoAirport)
             {
-                string[] videoDownloadDomains = new[]
-                {
-                    "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "ggpht.com", "youtubei.googleapis.com",
-                    "dl.google.com", "gvt1.com", "gvt2.com", "redirector.gvt1.com",
-                    "storage.googleapis.com",
-                    "netflix.com", "nflxvideo.net", "nflximg.net", "nflxso.net",
-                    "tiktok.com", "tiktokv.com", "tiktokcdn.com",
-                    "twitch.tv", "ttvnw.net", "vimeo.com", "disneyplus.com", "spotify.com", "scdn.co",
-                    "objects.githubusercontent.com", "release-assets.githubusercontent.com", "githubassets.com",
-                    "docker.io", "registry-1.docker.io", "production.cloudflare.docker.com",
-                    "steamcontent.com", "steamstatic.com", "akamaihd.net"
-                };
-                foreach (string d in videoDownloadDomains) sb.AppendLine("  - DOMAIN-SUFFIX," + d + "," + primaryGroup);
+                foreach (string d in DownloadHosts) sb.AppendLine("  - DOMAIN-SUFFIX," + d + "," + primaryGroup);
             }
+
+            // Keep the page, login and media streams together, even before GEOIP rules.
+            foreach (string host in new[] { "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com",
+                "ggpht.com", "youtubei.googleapis.com", "youtube-nocookie.com", "github.com", "docker.io",
+                "pypi.org", "huggingface.co", "netflix.com", "tiktok.com" })
+                sb.AppendLine("  - DOMAIN-SUFFIX," + host + "," + aiGroup);
 
             // 4. Module: All AI Platforms -> Google Pure Landing (CareyAI)
             if (settings.ModuleAiGoogle)
@@ -849,15 +814,16 @@ namespace CareyClash.Shared
                 string[] aiDomains = new[]
                 {
                     // Claude / Anthropic & Risk-Control / Turnstile / Billing / Telemetry Domains
-                    "claude.ai", "anthropic.com", "claude.com", "claudeusercontent.com",
+                    "claude.ai", "clau.de", "anthropic.com", "anthropic.zendesk.com", "claude.com", "claudeusercontent.com",
                     "challenges.cloudflare.com", "turnstile.cloudflare.com",
                     "statsig.anthropic.com", "statsigapi.net", "featuregates.org",
                     "a-cdn.anthropic.com", "servd-anthropic-website.b-cdn.net",
                     "stripe.com", "stripe.network", "js.stripe.com",
                     "intercom.io", "intercomcdn.com", "sentry.io",
                     "segment.io", "segment.com", "auth0.com", "gravatar.com",
-                    // Google / Gemini / Antigravity / AI Studio / Cloud Code
+                    // Google / Gemini / Antigravity / AI Studio / Cloud Code / Colab
                     "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+                    "colab.google", "colab.research.google.com",
                     "alkalimakersuite-pa.clients6.google.com", "deepmind.com", "deepmind.google",
                     "notebooklm.google.com", "labs.google", "antigravity.google", "antigravity.dev",
                     "codeassist.google.com", "cloudcode-pa.googleapis.com", "googleapis.com",
@@ -887,29 +853,39 @@ namespace CareyClash.Shared
             }
         }
 
+        private static void AppendDirectRules(StringBuilder sb)
+        {
+            // -1. Tailscale CGNAT & LAN direct protection (MUST precede QUIC block & proxy rules)
+            sb.AppendLine("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve");
+            sb.AppendLine("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve");
+            sb.AppendLine("  - DOMAIN-SUFFIX,local,DIRECT");
+            sb.AppendLine("  - DOMAIN-SUFFIX,ts.net,DIRECT");
+            sb.AppendLine("  - DOMAIN-SUFFIX,tailscale.com,DIRECT");
+            sb.AppendLine("  - DOMAIN-SUFFIX,tailscale.io,DIRECT");
+            sb.AppendLine("  - DOMAIN-SUFFIX,t3coderelay.com,DIRECT");
+
+            sb.AppendLine("  - IP-CIDR6,fd7a:115c:a1e0::/48,DIRECT,no-resolve");
+            foreach (string process in new[] { "tailscaled.exe", "tailscale.exe", "tailscale-ipn.exe" })
+                sb.AppendLine("  - PROCESS-NAME," + process + ",DIRECT");
+
+        }
+
         private static int BuildFromClashYaml(string yaml, AppSettings settings)
         {
-            var managedTopKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-            {
-                "port", "socks-port", "redir-port", "tproxy-port", "mixed-port",
-                "allow-lan", "bind-address", "mode", "log-level", "ipv6",
-                "external-controller", "secret", "unified-delay", "tcp-concurrent",
-                "keep-alive-interval", "find-process-mode", "dns", "tun", "profile"
-            };
-
             string[] lines = yaml.Replace("\r\n", "\n").Split('\n');
-            int proxyCount = 0;
             string detectedSelectGroup = "";
             bool inProxies = false;
             bool inProxyGroups = false;
             string currentGroupName = "";
-            var existingProxyNames = new HashSet<string>(StringComparer.Ordinal);
             var mainNodeNames = new List<string>();
 
             for (int i = 0; i < lines.Length; i++)
             {
                 string trimEnd = lines[i].TrimEnd();
-                if (trimEnd.Length > 0 && !char.IsWhiteSpace(trimEnd[0]) && !trimEnd.StartsWith("#"))
+                if (trimEnd.Length > 0 && !char.IsWhiteSpace(trimEnd[0]) && !trimEnd.StartsWith("#") && !trimEnd.StartsWith("- "))
                 {
                     int colonIdx = trimEnd.IndexOf(':');
                     if (colonIdx > 0)
@@ -924,27 +900,23 @@ namespace CareyClash.Shared
                     string t = trimEnd.Trim();
                     if (t.StartsWith("- {"))
                     {
-                        proxyCount++;
-                        var m = Regex.Match(t, @"name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
+                        var m = Regex.Match(t, @"(?<![\w-])name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
                         if (m.Success)
                         {
                             string nm = !string.IsNullOrEmpty(m.Groups[1].Value) ? m.Groups[1].Value
                                 : (!string.IsNullOrEmpty(m.Groups[2].Value) ? m.Groups[2].Value : m.Groups[3].Value.Trim());
                             if (!string.IsNullOrEmpty(nm))
                             {
-                                existingProxyNames.Add(nm);
-                                if (!NodeScorer.IsInfoNode(nm) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
+                                if (NodeScorer.IsRealNode(nm, null) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
                             }
                         }
                     }
                     else if (t.StartsWith("- name:"))
                     {
-                        proxyCount++;
                         string nm = UnquoteYaml(t.Substring(7).Trim());
                         if (!string.IsNullOrEmpty(nm))
                         {
-                            existingProxyNames.Add(nm);
-                            if (!NodeScorer.IsInfoNode(nm) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
+                            if (NodeScorer.IsRealNode(nm, null) && !mainNodeNames.Contains(nm)) mainNodeNames.Add(nm);
                         }
                     }
                 }
@@ -959,7 +931,7 @@ namespace CareyClash.Shared
                             : "";
                         if (string.Equals(gtype, "select", StringComparison.OrdinalIgnoreCase))
                         {
-                            var nm = Regex.Match(t, @"name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
+                            var nm = Regex.Match(t, @"(?<![\w-])name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
                             if (nm.Success)
                             {
                                 string gname = !string.IsNullOrEmpty(nm.Groups[1].Value) ? nm.Groups[1].Value
@@ -981,193 +953,30 @@ namespace CareyClash.Shared
                 }
             }
 
-            string primaryGroup = string.IsNullOrEmpty(detectedSelectGroup) ? "GLOBAL" : detectedSelectGroup;
-
-            // Extract Google AI landing proxies and wrap with dialer-proxy -> CareyRelay (or primaryGroup)
-            var relayCandidates = BuildRelayCandidates(settings, mainNodeNames);
-            bool useHighAvailRelay = settings.EnableAiChainRelay && settings.EnableHighAvailRelay
-                && HasDedicatedGoogleLandingSubscription(settings) && relayCandidates.Count > 0;
-            string relayTarget = useHighAvailRelay ? "CareyRelay" : primaryGroup;
-
-            List<string> googleProxyBlocks;
-            List<string> googleNodeNames;
-            ExtractGoogleLandingProxies(settings, relayTarget, existingProxyNames, out googleProxyBlocks, out googleNodeNames);
-            bool emitCareyRelay = useHighAvailRelay && googleNodeNames.Count > 0;
-            string aiGroupName = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
-            bool hasAiGroup = googleNodeNames.Count > 0 || mainNodeNames.Count > 0;
-            string aiGroup = hasAiGroup ? aiGroupName : primaryGroup;
-
-            var keptBody = new StringBuilder();
-            bool skippingSection = false;
-            bool injectedGoogleProxies = false;
-            bool injectedAiGroup = false;
-            string activeListSection = "";
-            int rawListDelta = 0;
-            bool detectedSectionIndent = false;
-
-            for (int i = 0; i < lines.Length; i++)
+            // Keep the provider's original selector name for saved choices, never its rules or fallback groups.
+            string primaryGroup = detectedSelectGroup;
+            if (string.IsNullOrWhiteSpace(primaryGroup) || primaryGroup == "GLOBAL" || primaryGroup == "CareyAI" ||
+                primaryGroup == "CareyRelay" || primaryGroup == "CareyAutoFailover" || primaryGroup.Contains(","))
+                primaryGroup = "CareyProxy";
+            var proxyLines = new List<string>();
+            int margin = -1;
+            inProxies = false;
+            foreach (string raw in lines)
             {
-                string trimEnd = lines[i].TrimEnd();
-                if (trimEnd.Length > 0 && !char.IsWhiteSpace(trimEnd[0]) && !trimEnd.StartsWith("#"))
+                string line = raw.TrimEnd();
+                if (line.Length == 0 || line.TrimStart().StartsWith("#")) continue;
+                if (!char.IsWhiteSpace(line[0]) && !line.StartsWith("- "))
                 {
-                    int colonIdx = trimEnd.IndexOf(':');
-                    if (colonIdx > 0)
-                    {
-                        string topKey = trimEnd.Substring(0, colonIdx).Trim();
-                        skippingSection = managedTopKeys.Contains(topKey);
-                        if (topKey.Equals("proxies", StringComparison.OrdinalIgnoreCase) ||
-                            topKey.Equals("proxy-groups", StringComparison.OrdinalIgnoreCase) ||
-                            topKey.Equals("rules", StringComparison.OrdinalIgnoreCase))
-                        {
-                            activeListSection = topKey.ToLowerInvariant();
-                            detectedSectionIndent = false;
-                            rawListDelta = 0;
-                        }
-                        else
-                        {
-                            activeListSection = "";
-                        }
-                    }
+                    inProxies = line.Equals("proxies:", StringComparison.OrdinalIgnoreCase);
+                    continue;
                 }
-                if (skippingSection) continue;
-
-                string outLine = trimEnd;
-                string t = trimEnd.Trim();
-
-                if (!string.IsNullOrEmpty(activeListSection) &&
-                    !t.Equals("proxies:", StringComparison.OrdinalIgnoreCase) &&
-                    !t.Equals("proxy-groups:", StringComparison.OrdinalIgnoreCase) &&
-                    !t.Equals("rules:", StringComparison.OrdinalIgnoreCase) &&
-                    t.Length > 0 && !t.StartsWith("#"))
-                {
-                    int leadSpaces = 0;
-                    while (leadSpaces < outLine.Length && outLine[leadSpaces] == ' ') leadSpaces++;
-                    if (!detectedSectionIndent && t.StartsWith("-"))
-                    {
-                        rawListDelta = 2 - leadSpaces;
-                        detectedSectionIndent = true;
-                    }
-                    if (detectedSectionIndent && rawListDelta != 0)
-                    {
-                        if (rawListDelta < 0)
-                        {
-                            int removeCount = Math.Min(-rawListDelta, leadSpaces);
-                            outLine = outLine.Substring(removeCount);
-                        }
-                        else
-                        {
-                            outLine = new string(' ', rawListDelta) + outLine;
-                        }
-                    }
-                }
-
-                // Sanitize proxy-groups (both flow-style '- { ... proxies: [...] }' and block-style):
-                // 1) Strip fake airport info entries (e.g. '剩余流量：946.6 GB', '套餐到期')
-                // 2) Prefer an explicit download default regardless of region or legacy lock.
-                if (activeListSection == "proxy-groups")
-                {
-                    if (t.StartsWith("- {"))
-                    {
-                        outLine = SanitizeFlowProxyGroupLine(outLine, primaryGroup, settings);
-                    }
-                    else if (t.StartsWith("- name:") && UnquoteYaml(t.Substring(7).Trim()) == primaryGroup &&
-                             mainNodeNames.Contains(settings.DefaultDownloadNode))
-                    {
-                        PromoteBlockNode(lines, i, settings.DefaultDownloadNode);
-                    }
-                    else if (t.StartsWith("- ") && !t.StartsWith("- name:", StringComparison.OrdinalIgnoreCase))
-                    {
-                        string itemName = UnquoteYaml(t.Substring(2).Trim());
-                        if (NodeScorer.IsInfoNode(itemName)) continue;
-                    }
-                }
-
-                keptBody.AppendLine(outLine);
-
-                if (!injectedGoogleProxies && t.Equals("proxies:", StringComparison.OrdinalIgnoreCase) && googleProxyBlocks.Count > 0)
-                {
-                    foreach (string gp in googleProxyBlocks) keptBody.AppendLine(gp);
-                    injectedGoogleProxies = true;
-                }
-                else if (!injectedAiGroup && t.Equals("proxy-groups:", StringComparison.OrdinalIgnoreCase) && hasAiGroup)
-                {
-                    if (emitCareyRelay) AppendCareyRelayGroup(keptBody, relayCandidates);
-                    AppendAiProxyGroup(keptBody, settings, primaryGroup, googleNodeNames, mainNodeNames);
-                    injectedAiGroup = true;
-                }
-                else if (t.Equals("rules:", StringComparison.OrdinalIgnoreCase))
-                {
-                    AppendInjectedRules(keptBody, settings, primaryGroup, aiGroup);
-                }
+                if (!inProxies) continue;
+                int indent = line.Length - line.TrimStart().Length;
+                if (margin < 0) margin = indent;
+                if (indent < margin) throw new InvalidOperationException("节点列表缩进不一致。");
+                proxyLines.Add("  " + line.Substring(margin));
             }
-
-            string finalYaml = BuildHeaderYaml(settings) + keptBody.ToString();
-            WriteAndValidateRuntimeConfig(finalYaml);
-            settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
-            settings.PrimaryGroupName = primaryGroup;
-            return proxyCount;
-        }
-
-        private static string SanitizeFlowProxyGroupLine(string line, string primaryGroup, AppSettings settings)
-        {
-            try
-            {
-                var pm = Regex.Match(line, @"(proxies\s*:\s*\[)(.*)(\])");
-                if (!pm.Success) return line;
-
-                string rawList = pm.Groups[2].Value;
-                var items = SplitFlowYamlItems(rawList);
-                if (items.Count == 0) return line;
-
-                var cleaned = new List<string>();
-                foreach (string rawItem in items)
-                {
-                    string unq = UnquoteYaml(rawItem.Trim());
-                    if (string.IsNullOrEmpty(unq) || NodeScorer.IsInfoNode(unq)) continue;
-                    cleaned.Add(rawItem.Trim());
-                }
-                if (cleaned.Count == 0) return line;
-
-                // Check if this group is the primary select group
-                var nm = Regex.Match(line, @"name\s*:\s*(?:""([^""]+)""|'([^']+)'|([^,}]+))");
-                string gname = nm.Success
-                    ? (!string.IsNullOrEmpty(nm.Groups[1].Value) ? nm.Groups[1].Value : (!string.IsNullOrEmpty(nm.Groups[2].Value) ? nm.Groups[2].Value : nm.Groups[3].Value.Trim()))
-                    : "";
-                bool isPrimary = !string.IsNullOrEmpty(primaryGroup) && string.Equals(gname, primaryGroup, StringComparison.Ordinal);
-
-                if (isPrimary && NodeScorer.IsRealNode(settings.DefaultDownloadNode, null))
-                {
-                    string list = PromoteInlineNode("[" + string.Join(", ", cleaned.ToArray()) + "]", settings.DefaultDownloadNode);
-                    return line.Substring(0, pm.Groups[2].Index - 1) + list + line.Substring(pm.Index + pm.Length);
-                }
-                if (isPrimary && settings.LockTaiwanDefault)
-                {
-                    var twPreferred = new List<string>();
-                    var others = new List<string>();
-                    foreach (string it in cleaned)
-                    {
-                        string unq = UnquoteYaml(it);
-                        if (NodeScorer.IsTaiwanNode(unq))
-                        {
-                            twPreferred.Add(it);
-                        }
-                        else
-                        {
-                            others.Add(it);
-                        }
-                    }
-                    if (twPreferred.Count > 0)
-                    {
-                        cleaned = new List<string>();
-                        cleaned.AddRange(twPreferred);
-                        cleaned.AddRange(others);
-                    }
-                }
-
-                string rebuilt = pm.Groups[1].Value + string.Join(", ", cleaned.ToArray()) + pm.Groups[3].Value;
-                return line.Substring(0, pm.Index) + rebuilt + line.Substring(pm.Index + pm.Length);
-            }
-            catch { return line; }
+            return BuildChannels(settings, primaryGroup, mainNodeNames, proxyLines);
         }
 
         internal static List<string> SplitFlowYamlItems(string raw)
@@ -1194,10 +1003,10 @@ namespace CareyClash.Shared
             return list;
         }
 
-        private static string BuildHeaderYaml(AppSettings settings)
+        private static string BuildHeaderYaml(AppSettings settings, string dnsGroup = "")
         {
             var sb = new StringBuilder();
-            sb.AppendLine("# Generated by CareyClash v1.02 - Zero-Leak Dual-Channel (Airport + CareyRelay + Google AI Landing)");
+            sb.AppendLine("# Generated by CareyClash v" + AppSettings.AppVersion + " - Zero-Leak Dual-Channel (Airport + CareyRelay + Google AI Landing)");
             sb.AppendLine("mixed-port: " + settings.MixedPort);
             sb.AppendLine("allow-lan: " + (settings.AllowLan ? "true" : "false"));
             sb.AppendLine("bind-address: " + (settings.AllowLan ? "\"*\"" : "127.0.0.1"));
@@ -1211,8 +1020,7 @@ namespace CareyClash.Shared
             sb.AppendLine("external-controller: 127.0.0.1:" + settings.ControllerPort);
             sb.AppendLine("secret: " + YamlQuote(settings.ControllerSecret));
             sb.AppendLine("profile:");
-            sb.AppendLine("  store-selected: " + (string.IsNullOrEmpty(settings.DefaultAiNode) &&
-                string.IsNullOrEmpty(settings.DefaultDownloadNode) ? "true" : "false"));
+            sb.AppendLine("  store-selected: false"); // Never persist a temporary selector.
             sb.AppendLine("  store-fake-ip: true");
             sb.AppendLine("dns:");
             sb.AppendLine("  enable: true");
@@ -1222,8 +1030,16 @@ namespace CareyClash.Shared
             sb.AppendLine("  enhanced-mode: fake-ip");
             sb.AppendLine("  fake-ip-range: 198.18.0.1/16");
             sb.AppendLine("  fake-ip-filter:");
+            sb.AppendLine("    - \"100.64.0.0/10\"");
+            sb.AppendLine("    - \"fd7a:115c:a1e0::/48\"");
             sb.AppendLine("    - \"*.lan\"");
             sb.AppendLine("    - \"*.local\"");
+            sb.AppendLine("    - \"*.ts.net\"");
+            sb.AppendLine("    - \"+.ts.net\"");
+            sb.AppendLine("    - \"+.tailscale.com\"");
+            sb.AppendLine("    - \"+.tailscale.io\"");
+            sb.AppendLine("    - \"*.t3coderelay.com\"");
+            sb.AppendLine("    - \"+.t3coderelay.com\"");
             sb.AppendLine("    - \"localhost.ptlogin2.qq.com\"");
             sb.AppendLine("    - \"+.msftconnecttest.com\"");
             sb.AppendLine("    - \"+.msftncsi.com\"");
@@ -1236,13 +1052,15 @@ namespace CareyClash.Shared
             sb.AppendLine("  direct-nameserver:");
             sb.AppendLine("    - https://doh.pub/dns-query");
             sb.AppendLine("    - https://dns.alidns.com/dns-query");
+            string dnsSuffix = dnsGroup.Length == 0 ? "" : "#" + dnsGroup;
             sb.AppendLine("  nameserver:");
-            sb.AppendLine("    - https://1.1.1.1/dns-query");
-            sb.AppendLine("    - https://dns.google/dns-query");
+            sb.AppendLine("    - https://1.1.1.1/dns-query" + dnsSuffix);
+            sb.AppendLine("    - https://dns.google/dns-query" + dnsSuffix);
             sb.AppendLine("  nameserver-policy:");
+            sb.AppendLine("    \"+.ts.net\": [\"100.100.100.100\"]");
             string[] cnDnsPolicyDomains = new[]
             {
-                "+.cn", "+.baidu.com", "+.qq.com", "+.weixin.qq.com", "+.wechat.com",
+                "+.tailscale.com", "+.tailscale.io", "+.t3coderelay.com", "+.cn", "+.baidu.com", "+.qq.com", "+.weixin.qq.com", "+.wechat.com",
                 "+.taobao.com", "+.tmall.com", "+.aliyun.com", "+.aliyuncs.com",
                 "+.jd.com", "+.bilibili.com", "+.zhihu.com", "+.douyin.com",
                 "+.bytedance.com", "+.feishu.cn", "+.dingtalk.com", "+.163.com",
@@ -1259,6 +1077,13 @@ namespace CareyClash.Shared
             sb.AppendLine("  auto-route: true");
             sb.AppendLine("  auto-detect-interface: true");
             sb.AppendLine("  strict-route: " + (settings.StrictRoute ? "true" : "false"));
+            sb.AppendLine("  route-exclude-address:");
+            sb.AppendLine("    - 100.64.0.0/10");
+            sb.AppendLine("    - fd7a:115c:a1e0::/48");
+            sb.AppendLine("    - 127.0.0.0/8");
+            sb.AppendLine("    - 10.0.0.0/8");
+            sb.AppendLine("    - 172.16.0.0/12");
+            sb.AppendLine("    - 192.168.0.0/16");
             sb.AppendLine("  dns-hijack:");
             sb.AppendLine("    - any:53");
             sb.AppendLine();

@@ -118,7 +118,6 @@ namespace CareyClash.App
                 if (st != null)
                 {
                     st.ServiceReachable = true;
-                    if (st.RecommendedNodes == null) st.RecommendedNodes = new List<RecommendedNode>();
                     return st;
                 }
             }
@@ -199,7 +198,7 @@ namespace CareyClash.App
                 bool reuse = ConfigBuilder.IsSingleSubscriptionReuseMode(settings);
                 foreach (string name in allNames)
                 {
-                    if (downloadNames.Contains(name) || (!foundDownload && (reuse || !aiNames.Contains(name))))
+                    if (NodeScorer.IsDownloadNode(name) && (downloadNames.Contains(name) || (!foundDownload && (reuse || !aiNames.Contains(name)))))
                         airportNodes.Add(new ProxyNodeInfo { Name = name });
                     if (aiNames.Contains(name) || (reuse && aiNames.Count == 0))
                         aiNodes.Add(new ProxyNodeInfo { Name = name });
@@ -240,12 +239,6 @@ namespace CareyClash.App
                 return rest.Trim().Trim('"', '\'');
             }
             return "";
-        }
-
-        public void DismissUnstableAlert(AppSettings settings)
-        {
-            try { HttpRequest("POST", BuildLoopbackUri(settings.ServicePort, "/dismiss_alert"), "{}", null, 2000); }
-            catch { }
         }
 
         public void StartCore(AppSettings settings)
@@ -347,13 +340,8 @@ namespace CareyClash.App
             string aiGroup = string.IsNullOrEmpty(settings.AiGroupName) ? "CareyAI" : settings.AiGroupName;
             string curAi;
             var list = FetchAiGroupNodes(settings, out curAi);
-            string target = list.Exists(n => n.Name == settings.DefaultAiNode) ? settings.DefaultAiNode
-                : list.Exists(n => n.Name == settings.AiSelectedNode) ? settings.AiSelectedNode
-                : list.Count > 0 ? list[0].Name : "";
-            if (!string.IsNullOrEmpty(target))
-            {
-                SelectGroupNode(settings, aiGroup, target, true);
-            }
+            string target = NodeScorer.FixedAiNode(settings, list.ConvertAll(n => n.Name));
+            SwitchGroup(settings, aiGroup, target);
             try { HttpRequest("DELETE", BuildLoopbackUri(settings.ControllerPort, "/connections"), null, settings.ControllerSecret, 2500); } catch { }
             if (updateLockedIp)
             {
@@ -369,6 +357,12 @@ namespace CareyClash.App
                 }
             }
             return settings.LockedAiExitIp ?? "";
+        }
+
+        public void RetryDownload(AppSettings settings)
+        {
+            try { HttpRequest("POST", BuildLoopbackUri(settings.ServicePort, "/retry_download"), "{}", null, 3000); }
+            catch (Exception ex) { AppendLocalCoreLog("Retry download: " + ex.Message); }
         }
 
         public void TriggerHeal(AppSettings settings)
@@ -397,7 +391,7 @@ namespace CareyClash.App
 
         public List<ProxyNodeInfo> FetchNodes(AppSettings settings, out string activeGroup, out string currentSelected)
         {
-            return FetchGroupNodes(settings, settings.PrimaryGroupName, true, out activeGroup, out currentSelected);
+            return FetchGroupNodes(settings, settings.PrimaryGroupName, false, out activeGroup, out currentSelected);
         }
 
         public List<ProxyNodeInfo> FetchAiGroupNodes(AppSettings settings, out string currentAiSelected)
@@ -481,10 +475,12 @@ namespace CareyClash.App
 
         public void ApplyLocalDefaults(AppSettings settings)
         {
-            bool guardActive = settings.AiIpGuardEnabled && GetDaemonStatus(settings).AiIpDriftDetected;
+            var status = GetDaemonStatus(settings);
+            bool guardActive = settings.AiIpGuardEnabled && status.AiIpDriftDetected;
             foreach (bool ai in new[] { true, false })
             {
                 if (ai && guardActive) continue;
+                if (!ai && !string.IsNullOrEmpty(status.DownloadRecovery)) continue;
                 string target = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
                 if (string.IsNullOrEmpty(target)) continue;
                 try
@@ -510,7 +506,6 @@ namespace CareyClash.App
             if (isAiGroup) settings.AiSelectedNode = nodeName;
             else settings.LastSelectedNode = nodeName;
             SettingsStore.Save(settings);
-            if (!isAiGroup) DismissUnstableAlert(settings);
         }
 
         public void SwitchGroup(AppSettings settings, string groupName, string nodeName)
@@ -728,7 +723,7 @@ namespace CareyClash.App
                 ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11 | SecurityProtocolType.Tls;
                 var proxy = new WebProxy(IPAddress.Loopback.ToString(), settings.MixedPort);
                 aiIp = FetchTraceIp(proxy, "claude.ai", "/cdn-cgi/trace");
-                downloadIp = FetchTraceIp(proxy, "www.cloudflare.com", "/cdn-cgi/trace");
+                downloadIp = FetchTraceIp(proxy, "speed.cloudflare.com", "/cdn-cgi/trace");
             }
             catch { }
         }
@@ -1101,7 +1096,7 @@ namespace CareyClash.App
         public string ApplyNaturalRuleCommand(AppSettings settings, string cmd)
         {
             string raw = (cmd ?? "").Trim();
-            if (string.IsNullOrEmpty(raw)) throw new Exception("请输入规则指令，例如：直连 baidu.com、AI落地 claude.ai 或 机场 youtube.com");
+            if (string.IsNullOrEmpty(raw)) throw new Exception("请输入规则指令，例如：直连 baidu.com、AI落地 claude.ai 或 机场 steamcontent.com");
 
             string ruleLine = "";
             if (raw.StartsWith("直连 ") || raw.StartsWith("direct ", StringComparison.OrdinalIgnoreCase))
@@ -1130,7 +1125,7 @@ namespace CareyClash.App
             }
             else
             {
-                throw new Exception("格式示例：「直连 baidu.com」「AI落地 cursor.sh」「机场 youtube.com」「屏蔽 ads.com」");
+                throw new Exception("格式示例：「直连 baidu.com」「AI落地 cursor.sh」「机场 steamcontent.com」「屏蔽 ads.com」");
             }
 
             // Replace any conflicting custom rule for the same domain

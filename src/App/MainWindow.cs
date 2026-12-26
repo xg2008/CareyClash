@@ -26,9 +26,10 @@ using LinearGradientBrush = System.Windows.Media.LinearGradientBrush;
 
 namespace CareyClash.App
 {
-    public class MainWindow : Window, Forms.IWin32Window
+    public partial class MainWindow : Window, Forms.IWin32Window
     {
         IntPtr Forms.IWin32Window.Handle { get { return new System.Windows.Interop.WindowInteropHelper(this).Handle; } }
+        private Button _retryDownload;
         private TextBlock _nodeStatus;
         private bool _applyingDefault;
         private AppSettings _settings;
@@ -46,8 +47,6 @@ namespace CareyClash.App
         private bool _isBusy = false;
         private bool _modalOpen = false;
         private int _activeTab = 0; // 0=Home, 1=Nodes, 2=Audit(Claude), 3=Settings
-        private string _lastHandledAlertId = "";
-        private DateTime _suppressAlertsUntilUtc = DateTime.MinValue;
         private bool _startupAuditDone = false;
 
         private System.Windows.Forms.NotifyIcon _trayIcon;
@@ -56,7 +55,7 @@ namespace CareyClash.App
         private Style _iosToggleStyle;
 
         // Pages
-        private Grid _pageHome;
+        private ScrollViewer _pageHome;
         private Grid _pageNodes;
         private ScrollViewer _pageAudit;
         private ScrollViewer _pageSettings;
@@ -147,25 +146,57 @@ namespace CareyClash.App
         private bool _suppressToggleEvents = false;
 
         // Bottom 4-tab bar
+        private readonly Border[] _tabButtons = new Border[4];
         private TextBlock[] _tabIcons = new TextBlock[4];
         private TextBlock[] _tabLabels = new TextBlock[4];
 
-        private static bool _isDark = false;
-        private static WpfColor ColBg { get { return _isDark ? WpfColor.FromRgb(24, 24, 28) : WpfColor.FromRgb(242, 244, 248); } }
-        private static WpfColor ColCard { get { return _isDark ? WpfColor.FromRgb(36, 36, 42) : WpfColor.FromRgb(255, 255, 255); } }
-        private static WpfColor ColTextPrimary { get { return _isDark ? WpfColor.FromRgb(243, 244, 246) : WpfColor.FromRgb(23, 27, 38); } }
-        private static WpfColor ColTextSub { get { return _isDark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(126, 136, 154); } }
-        private static readonly WpfColor ColIosBlue = WpfColor.FromRgb(0, 122, 255);
+        private static string _themeMode = "glass"; // "light", "dark", "glass"
+        private static bool _isGlass { get { return string.Equals(_themeMode, "glass", StringComparison.OrdinalIgnoreCase); } }
+        private static bool _isDark { get { return _isGlass ? _glassDark : _themeMode == "dark"; } }
+        private static WpfColor ColBg
+        {
+            get
+            {
+                if (_isGlass) return _isDark ? WpfColor.FromArgb(47, 0, 0, 0) : WpfColor.FromArgb(98, 255, 255, 255);
+                return _isDark ? WpfColor.FromRgb(24, 24, 28) : WpfColor.FromRgb(242, 244, 248);
+            }
+        }
+        private static WpfColor ColCard
+        {
+            get
+            {
+                if (_isGlass) return _isDark ? WpfColor.FromArgb(23, 255, 255, 255) : WpfColor.FromArgb(126, 255, 255, 255);
+                return _isDark ? WpfColor.FromRgb(36, 36, 42) : WpfColor.FromRgb(255, 255, 255);
+            }
+        }
+        private static WpfColor ColTextPrimary { get { return _isDark ? WpfColor.FromRgb(248, 250, 252) : WpfColor.FromRgb(23, 27, 38); } }
+        private static WpfColor ColTextSub { get { return _isGlass ? (_isDark ? WpfColor.FromRgb(206, 211, 220) : WpfColor.FromRgb(67, 76, 91)) : (_isDark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(126, 136, 154)); } }
+        private static WpfColor ColIosBlue { get { return _isGlass ? (_isDark ? WpfColor.FromRgb(136, 193, 255) : WpfColor.FromRgb(0, 87, 176)) : WpfColor.FromRgb(0, 122, 255); } }
+        private static readonly WpfColor ColActionBlue = WpfColor.FromRgb(0, 104, 213);
         private static readonly WpfColor ColEmerald = WpfColor.FromRgb(16, 185, 129);
         private static readonly WpfColor ColTeal = WpfColor.FromRgb(15, 118, 110);
         private static readonly WpfColor ColAmber = WpfColor.FromRgb(245, 158, 11);
         private static readonly WpfColor ColRose = WpfColor.FromRgb(244, 63, 94);
-        private static WpfColor ColDivider { get { return _isDark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(238, 240, 245); } }
+        private static WpfColor ColDivider
+        {
+            get
+            {
+                if (_isGlass) return _isDark ? WpfColor.FromArgb(34, 255, 255, 255) : WpfColor.FromArgb(27, 20, 31, 44);
+                return _isDark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(238, 240, 245);
+            }
+        }
+
+        private static string NormalizeThemeMode(string mode)
+        {
+            if (string.Equals(mode, "light", StringComparison.OrdinalIgnoreCase)) return "light";
+            if (string.Equals(mode, "dark", StringComparison.OrdinalIgnoreCase)) return "dark";
+            return "glass";
+        }
 
         public MainWindow(bool startSilent)
         {
             _settings = SettingsStore.Load();
-            _isDark = string.Equals(_settings.ThemeMode, "dark", StringComparison.OrdinalIgnoreCase);
+            _themeMode = NormalizeThemeMode(_settings.ThemeMode);
 
             // Enforce auto-start and system proxy disabled on launch per user preferences
             if (_settings.DisableSystemProxy) _client.DisableWindowsSystemProxy();
@@ -175,7 +206,8 @@ namespace CareyClash.App
             Width = 392;
             Height = 736;
             WindowStyle = WindowStyle.None;
-            AllowsTransparency = true;
+            AllowsTransparency = false;
+            UseLayoutRounding = true;
             Background = WpfBrushes.Transparent;
             ResizeMode = ResizeMode.NoResize;
             ShowInTaskbar = false;
@@ -184,7 +216,7 @@ namespace CareyClash.App
 
             _iosToggleStyle = CreateIosToggleStyle();
             ModalTheme.AnchorWindow = this;
-            ModalTheme.OnExternalClickMinimize = delegate { if (!_isPinned && IsVisible) Hide(); };
+            ModalTheme.OnExternalClickMinimize = delegate { if (!_isPinned && IsVisible) CollapseToTray(true); };
 
             BuildUi();
             SetupTray();
@@ -208,6 +240,57 @@ namespace CareyClash.App
         private void PositionNearTray()
         {
             var wa = SystemParameters.WorkArea;
+            try
+            {
+                string anchorPath = AnchorPath;
+                if (File.Exists(anchorPath))
+                {
+                    var fi = new FileInfo(anchorPath);
+                    bool deskRunning = Process.GetProcessesByName("CareyDesk").Length > 0
+                        || Process.GetProcessesByName("smooth-shell").Length > 0;
+                    if (deskRunning || (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalMinutes <= 10)
+                    {
+                        string raw = File.ReadAllText(anchorPath, System.Text.Encoding.UTF8);
+                        var ser = new System.Web.Script.Serialization.JavaScriptSerializer();
+                        var obj = ser.Deserialize<Dictionary<string, object>>(raw);
+                        if (obj != null && obj.ContainsKey("iconCx") && obj.ContainsKey("barTop"))
+                        {
+                            double iconCxPx = Convert.ToDouble(obj["iconCx"]);
+                            double barTopPx = Convert.ToDouble(obj["barTop"]);
+                            double scaleX = 1.0, scaleY = 1.0;
+                            try
+                            {
+                                var src = PresentationSource.FromVisual(this);
+                                if (src != null && src.CompositionTarget != null)
+                                {
+                                    scaleX = src.CompositionTarget.TransformToDevice.M11;
+                                    scaleY = src.CompositionTarget.TransformToDevice.M22;
+                                }
+                            }
+                            catch { }
+                            if (scaleX <= 0.1) scaleX = 1.0;
+                            if (scaleY <= 0.1) scaleY = 1.0;
+
+                            double iconCx = iconCxPx / scaleX;
+                            double barTop = barTopPx / scaleY;
+                            double left = obj.ContainsKey("workLeft") ? Convert.ToDouble(obj["workLeft"]) / scaleX :
+                                (obj.ContainsKey("screenLeft") ? Convert.ToDouble(obj["screenLeft"]) / scaleX : wa.Left);
+                            double top = obj.ContainsKey("workTop") ? Convert.ToDouble(obj["workTop"]) / scaleY :
+                                (obj.ContainsKey("screenTop") ? Convert.ToDouble(obj["screenTop"]) / scaleY : wa.Top);
+                            double right = obj.ContainsKey("workRight") ? Convert.ToDouble(obj["workRight"]) / scaleX :
+                                left + (obj.ContainsKey("screenWidth") ? Convert.ToDouble(obj["screenWidth"]) / scaleX : wa.Width);
+                            // Match Desk's physical-pixel clamp so its second pass cannot move the popup.
+                            double minX = left + 8 / scaleX;
+                            Left = Math.Max(minX, Math.Min(iconCx - Width / 2, right - Width - 8 / scaleX));
+                            Height = Math.Min(736, Math.Max(420 / scaleY, barTop - top - 16 / scaleY));
+                            Top = Math.Max(top + 6 / scaleY, barTop - Height - 10 / scaleY);
+                            return;
+                        }
+                    }
+                }
+            }
+            catch { }
+            Height = Math.Min(736, Math.Max(420, wa.Height - 32));
             Left = wa.Right - Width - 16;
             Top = wa.Bottom - Height - 16;
         }
@@ -215,9 +298,9 @@ namespace CareyClash.App
         private void OnWindowDeactivated(object sender, EventArgs e)
         {
             // Auto-hide to tray on clicking desktop or any other window across ALL tabs (unless pinned or modal open)
-            if (!_isPinned && !_modalOpen && IsVisible)
+            if (!_isPinned && !_modalOpen && IsVisible && NativeVisible)
             {
-                Hide();
+                CollapseToTray(true);
             }
         }
 
@@ -269,11 +352,7 @@ namespace CareyClash.App
             {
                 if (e.Button == System.Windows.Forms.MouseButtons.Left)
                 {
-                    Dispatcher.Invoke(new Action(delegate
-                    {
-                        if (IsVisible) Hide();
-                        else ShowAndActivate();
-                    }));
+                    Dispatcher.Invoke(new Action(TogglePanel));
                 }
             };
         }
@@ -538,27 +617,30 @@ namespace CareyClash.App
 
         private void ShowAndActivate()
         {
+            _sinceHide.Reset();
+            _minimizing = false;
             PositionNearTray();
-            Show();
             WindowState = WindowState.Normal;
+            if (IsVisible && !NativeVisible) Hide();
+            Show();
             Activate();
             RefreshStateAsync();
         }
 
         private void BuildUi()
         {
-            var outerMargin = new Grid { Margin = new Thickness(10) };
-            Content = outerMargin;
-
-            var shell = new Border
+            _glassDark = !Personalization("AppsUseLightTheme", true);
+            var shell = _shell = new Border
             {
-                CornerRadius = new CornerRadius(24),
-                Background = new SolidColorBrush(ColBg),
-                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(26, 15, 23, 42)),
-                BorderThickness = new Thickness(1),
-                Effect = new DropShadowEffect { Color = WpfColor.FromRgb(15, 23, 42), BlurRadius = 24, ShadowDepth = 4, Opacity = 0.16 }
+                CornerRadius = new CornerRadius(11),
+                Background = SolidSurface(),
+                BorderBrush = new SolidColorBrush(_isGlass
+                    ? (_isDark ? WpfColor.FromArgb(74, 255, 255, 255) : WpfColor.FromArgb(194, 255, 255, 255))
+                    : ColDivider),
+                BorderThickness = new Thickness(1)
             };
-            outerMargin.Children.Add(shell);
+            Content = shell;
+            ApplyMaterial();
 
             var rootGrid = new Grid();
             rootGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
@@ -568,7 +650,7 @@ namespace CareyClash.App
 
             var topGlow = new Border
             {
-                CornerRadius = new CornerRadius(24, 24, 0, 0),
+                CornerRadius = new CornerRadius(11, 11, 0, 0),
                 IsHitTestVisible = false,
                 Background = new RadialGradientBrush
                 {
@@ -585,7 +667,7 @@ namespace CareyClash.App
                 }
             };
             Grid.SetRowSpan(topGlow, 2);
-            rootGrid.Children.Add(topGlow);
+            if (!_isGlass) rootGrid.Children.Add(topGlow);
 
             // Row 0: Header Bar — Drag zone is SEPARATE from buttons so Close/Pin ALWAYS respond cleanly!
             var headerGrid = new Grid();
@@ -630,7 +712,7 @@ namespace CareyClash.App
             winBtns.Children.Add(_btnPin);
 
             var closeTxt = new TextBlock { Text = "✕", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            var btnClose = CreateHeaderCircleBtn(closeTxt, "隐藏到托盘", delegate { Hide(); });
+            var btnClose = CreateHeaderCircleBtn(closeTxt, "隐藏到托盘", delegate { CollapseToTray(false); });
             winBtns.Children.Add(btnClose);
 
             // Row 1: 4 Content Pages
@@ -638,7 +720,13 @@ namespace CareyClash.App
             Grid.SetRow(pageHost, 1);
             rootGrid.Children.Add(pageHost);
 
-            _pageHome = BuildHomePage();
+            var home = BuildHomePage();
+            _pageHome = new ScrollViewer { Content = home, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalContentAlignment = VerticalAlignment.Stretch };
+            _pageHome.SizeChanged += delegate(object sender, SizeChangedEventArgs e)
+            {
+                home.Height = Math.Max(576, e.NewSize.Height - home.Margin.Top - home.Margin.Bottom);
+            };
             _pageNodes = BuildNodesPage();
             _pageAudit = BuildAuditPage();
             _pageSettings = BuildSettingsPage();
@@ -752,6 +840,12 @@ namespace CareyClash.App
                 Margin = new Thickness(0, 1, 0, 5)
             };
             heroStack.Children.Add(_txtHeroNode);
+            _retryDownload = new Button {
+                Visibility = Visibility.Collapsed, Background = WpfBrushes.Gold, Foreground = WpfBrushes.Black,
+                Padding = new Thickness(6, 3, 6, 3), MaxWidth = 330, FontSize = 11, Cursor = Cursors.Hand
+            };
+            _retryDownload.Click += delegate { ThreadPool.QueueUserWorkItem(delegate { _client.RetryDownload(_settings); }); };
+            heroStack.Children.Add(_retryDownload);
 
             // Multi-VPN Conflict Yellow Status Bar (hidden when healthy, clickable to reclaim core)
             _conflictStatusBar = new Border
@@ -852,8 +946,8 @@ namespace CareyClash.App
             heroStack.Children.Add(_aiDriftAlertBar);
 
             // Two Spacious Apple-Style Channel Cards: AI Channel + Download Channel (with Subscription Tag, Exit IP & Live Delay)
-            WpfColor aiAccent = _isDark ? WpfColor.FromRgb(165, 180, 252) : WpfColor.FromRgb(79, 70, 229);
-            WpfColor dlAccent = _isDark ? WpfColor.FromRgb(52, 211, 153) : ColTeal;
+            WpfColor aiAccent = _isGlass && _isDark ? WpfColor.FromRgb(214, 222, 255) : _isDark ? WpfColor.FromRgb(165, 180, 252) : WpfColor.FromRgb(79, 70, 229);
+            WpfColor dlAccent = _isGlass && _isDark ? WpfColor.FromRgb(146, 255, 210) : _isDark ? WpfColor.FromRgb(52, 211, 153) : ColTeal;
 
             _txtHomeAiIpLock = new TextBlock { Text = "🔓 IP锁", FontSize = 10.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub) };
             _btnHomeAiIpLock = new Border
@@ -932,7 +1026,7 @@ namespace CareyClash.App
             Grid.SetColumn(cardRules, 2);
             bento.Children.Add(cardRules);
 
-            _txtCardModeValue = new TextBlock { Text = FormatModeName(_settings.Mode), FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(_isDark ? ColEmerald : ColTeal), TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Center };
+            _txtCardModeValue = new TextBlock { Text = FormatModeName(_settings.Mode), FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(_isGlass && _isDark ? WpfColor.FromRgb(146, 255, 210) : _isDark ? ColEmerald : ColTeal), TextTrimming = TextTrimming.CharacterEllipsis, HorizontalAlignment = HorizontalAlignment.Center };
             var cardProxy = CreateHomeActionCard("⚡", WpfColor.FromRgb(16, 185, 129), I18n.T(lang, "card_proxy", "代理"), _txtCardModeValue, delegate { OpenProxyModeModal(); });
             Grid.SetColumn(cardProxy, 4);
             bento.Children.Add(cardProxy);
@@ -945,7 +1039,7 @@ namespace CareyClash.App
             var card = new Border
             {
                 Height = 116,
-                CornerRadius = new CornerRadius(18),
+                CornerRadius = new CornerRadius(_isGlass ? 8 : 18),
                 Background = new SolidColorBrush(ColCard),
                 Padding = new Thickness(10, 12, 10, 12),
                 Cursor = Cursors.Hand,
@@ -978,10 +1072,10 @@ namespace CareyClash.App
         {
             var card = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(240, 36, 36, 42) : WpfColor.FromArgb(238, 255, 255, 255)),
-                CornerRadius = new CornerRadius(16),
+                Background = new SolidColorBrush(_isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(240, 36, 36, 42) : WpfColor.FromArgb(238, 255, 255, 255))),
+                CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
                 Padding = new Thickness(12, 9, 12, 9),
-                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(_isDark ? (byte)55 : (byte)32, accent.R, accent.G, accent.B)),
+                BorderBrush = new SolidColorBrush(_isGlass ? ColDivider : WpfColor.FromArgb(_isDark ? (byte)55 : (byte)32, accent.R, accent.G, accent.B)),
                 BorderThickness = new Thickness(1),
                 Effect = CreateCardShadow()
             };
@@ -1126,7 +1220,7 @@ namespace CareyClash.App
             _txtTestAllLabel = new TextBlock { Text = "全部测速", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White };
             var btnTest = new Border
             {
-                Background = new SolidColorBrush(ColIosBlue),
+                Background = new SolidColorBrush(ColActionBlue),
                 CornerRadius = new CornerRadius(13),
                 Padding = new Thickness(12, 5, 12, 5),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1227,7 +1321,7 @@ namespace CareyClash.App
             _txtReAuditLabel = new TextBlock { Text = "重新质检", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White };
             var btnReAudit = new Border
             {
-                Background = new SolidColorBrush(ColIosBlue),
+                Background = new SolidColorBrush(ColActionBlue),
                 CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(12, 6, 12, 6),
                 Cursor = Cursors.Hand,
@@ -1242,7 +1336,7 @@ namespace CareyClash.App
             // Top Claude Status Banner
             _auditBanner = new Border
             {
-                CornerRadius = new CornerRadius(18),
+                CornerRadius = new CornerRadius(_isGlass ? 8 : 18),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(0, 0, 0, 14),
                 Background = _isDark
@@ -1280,7 +1374,7 @@ namespace CareyClash.App
 
             stack.Children.Add(new TextBlock { Text = "设置", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), Margin = new Thickness(2, 0, 0, 10) });
 
-            // Group 1: General, Appearance, Backup, Auto-Update & Disclaimer (v1.01)
+            // Group 1: General, Appearance, Backup, Auto-Update & Disclaimer
             stack.Children.Add(CreateGroupHeader("通用、外观与系统（v" + AppSettings.AppVersion + " " + _settings.EditionLabel() + "）"));
             var genCard = CreateIosGroupCard();
             stack.Children.Add(genCard);
@@ -1306,25 +1400,33 @@ namespace CareyClash.App
                 }, true));
 
             var themeTogglePanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var btnLight = CreateThemeChoiceBtn("浅色", !_isDark, delegate
+            var btnLight = CreateThemeChoiceBtn("白天", _themeMode == "light", delegate
             {
-                if (!_isDark) return;
-                _settings.ThemeMode = "light"; SettingsStore.Save(_settings); _isDark = false;
+                if (_themeMode == "light") return;
+                _settings.ThemeMode = "light"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "light";
                 RebuildUiPreservingTab(3);
             });
-            var btnDark = CreateThemeChoiceBtn("黑夜", _isDark, delegate
+            var btnDark = CreateThemeChoiceBtn("黑夜", _themeMode == "dark", delegate
             {
-                if (_isDark) return;
-                _settings.ThemeMode = "dark"; SettingsStore.Save(_settings); _isDark = true;
+                if (_themeMode == "dark") return;
+                _settings.ThemeMode = "dark"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "dark";
                 RebuildUiPreservingTab(3);
             });
-            btnDark.Margin = new Thickness(6, 0, 0, 0);
+            var btnGlass = CreateThemeChoiceBtn("透明", _themeMode == "glass", delegate
+            {
+                if (_themeMode == "glass") return;
+                _settings.ThemeMode = "glass"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "glass";
+                RebuildUiPreservingTab(3);
+            });
+            btnDark.Margin = new Thickness(5, 0, 0, 0);
+            btnGlass.Margin = new Thickness(5, 0, 0, 0);
             themeTogglePanel.Children.Add(btnLight);
             themeTogglePanel.Children.Add(btnDark);
-            genStack.Children.Add(CreateBaseSettingRow("🌗", WpfColor.FromRgb(88, 86, 214), "主题（macOS 风格）", themeTogglePanel, true));
+            themeTogglePanel.Children.Add(btnGlass);
+            genStack.Children.Add(CreateBaseSettingRow("🌗", WpfColor.FromRgb(88, 86, 214), "主题风格", themeTogglePanel, true));
 
             genStack.Children.Add(CreateActionRow("↕", WpfColor.FromRgb(14, 165, 233), "自定义节点地区排序",
-                new TextBlock { Text = (string.IsNullOrEmpty(_settings.NodePriorityOrder) ? "TW,JP,SG,US,HK" : _settings.NodePriorityOrder) + " ›", FontSize = 11.5, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center },
+                new TextBlock { Text = (string.IsNullOrEmpty(_settings.NodePriorityOrder) ? "HK,JP,SG,TW,US" : _settings.NodePriorityOrder) + " ›", FontSize = 11.5, Foreground = new SolidColorBrush(ColTextSub), VerticalAlignment = VerticalAlignment.Center },
                 delegate
                 {
                     _modalOpen = true;
@@ -1374,7 +1476,7 @@ namespace CareyClash.App
                         if (BackupRestoreDialog.Show(_isDark))
                         {
                             _settings = SettingsStore.Load();
-                            _isDark = string.Equals(_settings.ThemeMode, "dark", StringComparison.OrdinalIgnoreCase);
+                            _themeMode = NormalizeThemeMode(_settings.ThemeMode);
                             Title = "CareyClash v" + AppSettings.AppVersion + " · " + _settings.EditionLabel();
                             RebuildUiPreservingTab(3);
                             if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
@@ -1420,7 +1522,7 @@ namespace CareyClash.App
                 _settings.EnableHighAvailRelay = v; SettingsStore.Save(_settings);
                 if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             });
-            modStack.Children.Add(CreateBaseSettingRow("♻", WpfColor.FromRgb(14, 165, 233), "CareyRelay 自动高可用中转（IP 永不变）", _tglHighAvailRelay, true));
+            modStack.Children.Add(CreateBaseSettingRow("♻", WpfColor.FromRgb(14, 165, 233), "CareyRelay 每 20 秒检查中转节点", _tglHighAvailRelay, true));
 
             modStack.Children.Add(CreateBaseSettingRow("🤖", WpfColor.FromRgb(16, 185, 129), "AI 工具走 AI 代理通道", CreateIosToggle(_settings.ModuleAiGoogle, delegate(bool v)
             {
@@ -1428,7 +1530,7 @@ namespace CareyClash.App
                 if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
             }), true));
 
-            modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "视频与大流量下载走下载代理通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
+            modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "专用文件下载走下载通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
             {
                 _settings.ModuleVideoAirport = v; SettingsStore.Save(_settings);
                 if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
@@ -1492,7 +1594,7 @@ namespace CareyClash.App
             {
                 _settings.AutoHealEnabled = v; SettingsStore.Save(_settings);
             });
-            coreStack.Children.Add(CreateBaseSettingRow("⚡", WpfColor.FromRgb(255, 149, 0), "休眠自愈（波动弹窗问询·不擅自切换）", _tglAutoHeal, true));
+            coreStack.Children.Add(CreateBaseSettingRow("⚡", WpfColor.FromRgb(255, 149, 0), "后台静默自愈（仅下载节点自动切换）", _tglAutoHeal, true));
 
             _tglBlockQuic = CreateIosToggle(_settings.BlockQuic, delegate(bool v)
             {
@@ -1665,7 +1767,7 @@ namespace CareyClash.App
                     Foreground = new SolidColorBrush(ColTextPrimary),
                     BorderBrush = new SolidColorBrush(ColDivider),
                     BorderThickness = new Thickness(1),
-                    ToolTip = "示例：直连 baidu.com / AI落地 cursor.sh / 机场 youtube.com"
+                    ToolTip = "示例：直连 baidu.com / AI落地 cursor.sh / 机场 steamcontent.com"
                 };
                 Grid.SetColumn(_txtRuleCmd, 0);
                 cmdRow.Children.Add(_txtRuleCmd);
@@ -1724,8 +1826,13 @@ namespace CareyClash.App
                 CornerRadius = new CornerRadius(10),
                 Padding = new Thickness(10, 4, 10, 4),
                 Cursor = Cursors.Hand,
-                Child = new TextBlock { Text = label, FontSize = 11.5, FontWeight = active ? FontWeights.Bold : FontWeights.Normal, Foreground = active ? WpfBrushes.White : new SolidColorBrush(ColTextSub) }
+                Child = new TextBlock { Text = label, FontSize = 11.5, FontWeight = active ? FontWeights.Bold : FontWeights.Normal, Foreground = active ? (_isGlass && _isDark ? WpfBrushes.Black : WpfBrushes.White) : new SolidColorBrush(ColTextSub) }
             };
+            if (_isGlass && !active)
+            {
+                b.MouseEnter += delegate { b.Background = new SolidColorBrush(ColDivider); };
+                b.MouseLeave += delegate { b.Background = new SolidColorBrush(ColBg); };
+            }
             b.MouseLeftButtonUp += delegate { onClick(); };
             return b;
         }
@@ -1882,7 +1989,12 @@ namespace CareyClash.App
             {
                 try
                 {
-                    string repo = string.IsNullOrEmpty(_settings.GitHubRepo) ? "xg2008/CareyClash" : _settings.GitHubRepo;
+                    string repo = _settings.GitHubRepo;
+                    if (string.IsNullOrWhiteSpace(repo))
+                    {
+                        if (interactive) InvokeUi(delegate { ShowModalInfo("尚未配置更新仓库，请在设置文件中填写 GitHubRepo。"); });
+                        return;
+                    }
                     var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("https://api.github.com/repos/" + repo + "/releases/latest");
                     req.UserAgent = "CareyClash/" + AppSettings.AppVersion;
                     req.Timeout = 6000;
@@ -1948,8 +2060,8 @@ namespace CareyClash.App
         {
             var bar = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(248, 30, 30, 36) : WpfColor.FromArgb(248, 255, 255, 255)),
-                CornerRadius = new CornerRadius(0, 0, 24, 24),
+                Background = new SolidColorBrush(_isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(248, 30, 30, 36) : WpfColor.FromArgb(248, 255, 255, 255))),
+                CornerRadius = new CornerRadius(0, 0, 10, 10),
                 BorderBrush = new SolidColorBrush(ColDivider),
                 BorderThickness = new Thickness(0, 1, 0, 0)
             };
@@ -1968,7 +2080,14 @@ namespace CareyClash.App
 
         private Border CreateTabButton(int index, string icon, string title)
         {
-            var b = new Border { Background = WpfBrushes.Transparent, Cursor = Cursors.Hand };
+            var b = _tabButtons[index] = new Border { Background = WpfBrushes.Transparent, Cursor = Cursors.Hand };
+            if (_isGlass)
+            {
+                b.Margin = new Thickness(5, 8, 5, 8);
+                b.CornerRadius = new CornerRadius(12);
+                b.MouseEnter += delegate { if (_activeTab != index) b.Background = new SolidColorBrush(ColDivider); };
+                b.MouseLeave += delegate { if (_activeTab != index) b.Background = WpfBrushes.Transparent; };
+            }
             b.MouseLeftButtonUp += delegate
             {
                 SwitchTab(index);
@@ -1999,6 +2118,8 @@ namespace CareyClash.App
 
             for (int i = 0; i < 4; i++)
             {
+                if (_isGlass) _tabButtons[i].Background = i == index
+                    ? (WpfBrush)new SolidColorBrush(WpfColor.FromArgb(_isDark ? (byte)46 : (byte)30, 50, 145, 255)) : WpfBrushes.Transparent;
                 var brush = new SolidColorBrush(i == index ? ColIosBlue : ColTextSub);
                 _tabIcons[i].Foreground = brush;
                 _tabLabels[i].Foreground = brush;
@@ -2069,7 +2190,7 @@ namespace CareyClash.App
                 r.ExitIp, r.ExitRegion, r.ClaudeLatencyMs > 0 ? (r.ClaudeLatencyMs + "ms") : "--", r.CheckedAt);
 
             // 1. Claude Reachability & Region
-            string regionText = ok1 ? ("通过 (" + r.ExitRegion + " · " + r.ClaudeLatencyMs + "ms)") : ("异常 (" + r.ExitRegion + " 建议切换AI节点)");
+            string regionText = ok1 ? ("通过 (" + r.ExitRegion + " · " + r.ClaudeLatencyMs + "ms)") : ("异常 (" + r.ExitRegion + " 请检查 AI 节点)");
             _auditItemsStack.Children.Add(CreateAuditActionRow("Claude 官网与出口地区", regionText, ok1, "切换默认节点", delegate { PickDefaultNode(false); }, true));
 
             // 2. Fixed Node Lock + AI IP Guard (Combined)
@@ -2443,63 +2564,10 @@ namespace CareyClash.App
             });
         }
 
-        private void HandleUnstableAlertIfNeeded(DaemonStatus st)
-        {
-            if (_modalOpen || !st.IsUnstable || string.IsNullOrEmpty(st.AlertId)) return;
-            if (st.AlertId == _lastHandledAlertId) return;
-            if (DateTime.UtcNow < _suppressAlertsUntilUtc) return;
-
-            _lastHandledAlertId = st.AlertId;
-            _pinnedTop5 = st.RecommendedNodes != null ? new List<RecommendedNode>(st.RecommendedNodes) : new List<RecommendedNode>();
-
-            string twNode = AvailableDownloadDefault();
-            int twDelay = st.DefaultTaiwanDelay > 0 ? st.DefaultTaiwanDelay : GetNodeDelayByName(twNode);
-
-            _modalOpen = true;
-            try
-            {
-                var dlg = new AlertWindow(st.UnstableMessage, twNode, twDelay, _pinnedTop5);
-                dlg.ShowDialog();
-                if (dlg.Choice == "taiwan" && !string.IsNullOrEmpty(twNode))
-                {
-                    SelectNodeAsync(twNode);
-                }
-                else if (dlg.Choice == "quick" && _pinnedTop5.Count > 0)
-                {
-                    SelectNodeAsync(_pinnedTop5[0].Name);
-                }
-                else if (dlg.Choice == "manual")
-                {
-                    ShowAndActivate();
-                    SwitchTab(1);
-                    _nodeSubTab = 1;
-                    UpdateNodeSubTabVisuals();
-                    RenderNodeList();
-                    RunBackground(delegate { _client.DismissUnstableAlert(_settings); });
-                }
-                else
-                {
-                    _suppressAlertsUntilUtc = DateTime.UtcNow.AddMinutes(10);
-                    RunBackground(delegate { _client.DismissUnstableAlert(_settings); });
-                }
-            }
-            finally { _modalOpen = false; }
-        }
-
         private string AvailableDownloadDefault()
         {
             return _nodes.Exists(n => !n.IsGroup && n.Name == _settings.DefaultDownloadNode)
                 ? _settings.DefaultDownloadNode : "";
-        }
-
-        private int GetNodeDelayByName(string name)
-        {
-            if (string.IsNullOrEmpty(name)) return -1;
-            foreach (var n in _nodes)
-            {
-                if (string.Equals(n.Name, name, StringComparison.Ordinal)) return n.Delay;
-            }
-            return -1;
         }
 
         private void ShowModalInfo(string msg)
@@ -2520,7 +2588,14 @@ namespace CareyClash.App
 
         private static Border CreateIosGroupCard()
         {
-            return new Border { CornerRadius = new CornerRadius(16), Background = new SolidColorBrush(ColCard), Effect = CreateCardShadow() };
+            return new Border
+            {
+                CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
+                Background = new SolidColorBrush(ColCard),
+                BorderBrush = _isGlass ? new SolidColorBrush(ColDivider) : null,
+                BorderThickness = _isGlass ? new Thickness(1) : new Thickness(0),
+                Effect = CreateCardShadow()
+            };
         }
 
         private static Border CreateSoftPill(TextBlock content, Thickness margin)
@@ -2530,7 +2605,7 @@ namespace CareyClash.App
 
         private static Border CreateRightBentoCard(string iconGlyph, string title, TextBlock valueBlock, Action onClick)
         {
-            var card = new Border { Height = 68, CornerRadius = new CornerRadius(18), Background = new SolidColorBrush(ColCard), Padding = new Thickness(12, 10, 12, 10), Cursor = Cursors.Hand, Effect = CreateCardShadow() };
+            var card = new Border { Height = 68, CornerRadius = new CornerRadius(_isGlass ? 8 : 18), Background = new SolidColorBrush(ColCard), Padding = new Thickness(12, 10, 12, 10), Cursor = Cursors.Hand, Effect = CreateCardShadow() };
             card.MouseLeftButtonUp += delegate { onClick(); };
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
@@ -2553,7 +2628,7 @@ namespace CareyClash.App
         {
             var b = new Border
             {
-                Background = new SolidColorBrush(primary ? ColIosBlue : ColCard),
+                Background = new SolidColorBrush(primary ? ColActionBlue : ColCard),
                 CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(12, 6, 12, 6),
                 Margin = margin,
@@ -2625,6 +2700,7 @@ namespace CareyClash.App
 
         private static DropShadowEffect CreateCardShadow()
         {
+            if (_isGlass) return null;
             return new DropShadowEffect { Color = WpfColor.FromRgb(15, 23, 42), BlurRadius = 16, ShadowDepth = 2, Opacity = 0.055 };
         }
 
@@ -2771,7 +2847,7 @@ namespace CareyClash.App
                 {
                     var btnFix = new Border
                     {
-                        Background = new SolidColorBrush(ColIosBlue),
+                        Background = new SolidColorBrush(ColActionBlue),
                         CornerRadius = new CornerRadius(10),
                         Padding = new Thickness(16, 8, 16, 8),
                         Cursor = Cursors.Hand,
@@ -2921,14 +2997,14 @@ namespace CareyClash.App
                 var subCard = new Border
                 {
                     Background = new SolidColorBrush(ModalTheme.Card(_isDark)),
-                    CornerRadius = new CornerRadius(16),
+                    CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
                     Padding = new Thickness(14, 12, 14, 12),
                     Margin = new Thickness(0, 2, 0, 8)
                 };
                 var subStack = new StackPanel();
                 subCard.Child = subStack;
 
-                subStack.Children.Add(new TextBlock { Text = "下载代理通道订阅（视频 / 下载 / 常规流量）", FontSize = 11.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ModalTheme.TextSub(_isDark)), Margin = new Thickness(0, 0, 0, 5) });
+                subStack.Children.Add(new TextBlock { Text = "下载代理通道订阅（香港、日本、新加坡）", FontSize = 11.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ModalTheme.TextSub(_isDark)), Margin = new Thickness(0, 0, 0, 5) });
                 _txtSubInput = new TextBox
                 {
                     Text = _settings.SubscriptionUrl,
@@ -2944,7 +3020,7 @@ namespace CareyClash.App
                 };
                 subStack.Children.Add(_txtSubInput);
 
-                subStack.Children.Add(new TextBlock { Text = "AI 代理通道订阅（AI 工具与纯净落地专属）", FontSize = 11.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ModalTheme.TextSub(_isDark)), Margin = new Thickness(0, 10, 0, 5) });
+                subStack.Children.Add(new TextBlock { Text = "AI 代理通道订阅（默认新加坡固定出口）", FontSize = 11.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ModalTheme.TextSub(_isDark)), Margin = new Thickness(0, 10, 0, 5) });
                 _txtGoogleSubInput = new TextBox
                 {
                     Text = _settings.GoogleLandingSubUrl,
@@ -2975,7 +3051,7 @@ namespace CareyClash.App
                 subStack.Children.Add(subBtnRow);
 
                 _txtImportBtnLabel = new TextBlock { Text = "同步双订阅", FontSize = 12.2, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White, HorizontalAlignment = HorizontalAlignment.Center };
-                var btnImport = new Border { Background = new SolidColorBrush(ColIosBlue), CornerRadius = new CornerRadius(10), Padding = new Thickness(0, 9, 0, 9), Cursor = Cursors.Hand, Child = _txtImportBtnLabel };
+                var btnImport = new Border { Background = new SolidColorBrush(ColActionBlue), CornerRadius = new CornerRadius(10), Padding = new Thickness(0, 9, 0, 9), Cursor = Cursors.Hand, Child = _txtImportBtnLabel };
                 btnImport.MouseLeftButtonUp += delegate { OnImportSubscriptionClicked(); };
                 Grid.SetColumn(btnImport, 0);
                 subBtnRow.Children.Add(btnImport);
@@ -3017,7 +3093,7 @@ namespace CareyClash.App
                 if (_txtSubInput != null) _txtSubInput.Text = input;
                 if (_txtGoogleSubInput != null) _txtGoogleSubInput.Text = "";
             }
-            if (string.IsNullOrEmpty(input)) { ShowModalInfo("请先粘贴下载代理通道或 AI 代理通道订阅链接。"); return; }
+            if (string.IsNullOrEmpty(input)) { ShowModalInfo("请先粘贴下载代理通道订阅链接。"); return; }
             if (_txtGoogleSubInput != null) _settings.GoogleLandingSubUrl = gUrl;
 
             if (_txtImportBtnLabel != null) _txtImportBtnLabel.Text = "同步中...";
@@ -3426,9 +3502,7 @@ namespace CareyClash.App
                     {
                         aiNodes = offAi;
                         if (!st.CoreRunning || string.IsNullOrEmpty(curAi))
-                            curAi = offAi.Exists(n => n.Name == _settings.DefaultAiNode) ? _settings.DefaultAiNode
-                                : offAi.Exists(n => n.Name == _settings.AiSelectedNode) ? _settings.AiSelectedNode
-                                : offAi.Count > 0 ? offAi[0].Name : "";
+                            curAi = offAi.Count == 0 ? "" : NodeScorer.FixedAiNode(_settings, offAi.ConvertAll(n => n.Name));
                     }
                 }
 
@@ -3462,6 +3536,12 @@ namespace CareyClash.App
                         }
                     }
 
+                    if (_retryDownload != null)
+                    {
+                        _retryDownload.Visibility = st.CoreRunning && !string.IsNullOrEmpty(st.DownloadRecovery) ? Visibility.Visible : Visibility.Collapsed;
+                        _retryDownload.ToolTip = st.DownloadRecovery;
+                        _retryDownload.Content = "立即尝试切回  ·  " + st.DownloadRecovery;
+                    }
                     if (_aiDriftAlertBar != null)
                     {
                         _aiDriftAlertBar.Visibility = st.AiIpDriftDetected ? Visibility.Visible : Visibility.Collapsed;
@@ -3505,7 +3585,7 @@ namespace CareyClash.App
                     }
                     else if (st.CoreRunning)
                     {
-                        _txtOrbState.Text = st.WifiBypassActive ? "信任直连" : (st.HealthState == "healing" ? "巡检中" : (!pipe.CoreToProxyOk ? "链路异常" : (st.IsUnstable ? "波动" : "已连接")));
+                        _txtOrbState.Text = st.WifiBypassActive ? "信任直连" : (st.HealthState == "healing" ? "巡检中" : (!pipe.CoreToProxyOk ? "链路异常" : "已连接"));
                         _txtHeroNode.Text = string.IsNullOrEmpty(curAi)
                             ? (string.IsNullOrEmpty(cur) ? "已连接节点" : cur)
                             : ("AI: " + curAi);
@@ -3622,7 +3702,6 @@ namespace CareyClash.App
                         }
                     }
 
-                    HandleUnstableAlertIfNeeded(st);
                 });
             });
         }
@@ -3673,7 +3752,7 @@ namespace CareyClash.App
                     {
                         Text = isSingleSubReuse
                             ? "单订阅双通道复用模式 · 已自动关闭链式防自环，可独立锁定 AI 节点"
-                            : "AI 代理通道 · 默认节点与下载通道独立设置",
+                            : "AI 代理通道 · 默认新加坡，缺少固定节点时阻断",
                         FontSize = 10.8,
                         FontWeight = FontWeights.SemiBold,
                         Foreground = new SolidColorBrush(_isDark ? WpfColor.FromRgb(199, 210, 254) : WpfColor.FromRgb(67, 56, 202))
@@ -3729,7 +3808,7 @@ namespace CareyClash.App
                         ? "链路模式：单订阅自动复用双通道（已自动关闭链式代理防自环）"
                         : (_settings.EnableAiChainRelay
                             ? (_settings.EnableHighAvailRelay
-                                ? "链路模式：CareyRelay 自动高可用中转 → AI 静态落地（IP 永不变）"
+                                ? "链路模式：CareyRelay 自动高可用中转 → AI 固定出口"
                                 : "链路模式：下载通道中转 → AI 代理通道落地")
                             : "链路模式：直连 AI 代理通道"),
                     FontSize = 12,
@@ -3738,9 +3817,7 @@ namespace CareyClash.App
                 });
                 tipStack.Children.Add(new TextBlock
                 {
-                    Text = isSingleSubReuse
-                        ? "Claude、Google、Gemini、Antigravity、ChatGPT、Codex 等 AI 站点走此处锁定节点；YouTube 与大流量下载走下载通道锁定节点，1 条订阅也能双通道独立分流。"
-                        : "Claude、Google、Gemini、Antigravity、ChatGPT、Codex 等 AI 站点自动走这里；YouTube、大文件下载自动分流到「下载代理通道」，不浪费纯净 AI 通道流量。",
+                    Text = "外网和 YouTube 网页、视频共用固定出口。专用文件下载可自动避险。",
                     FontSize = 11,
                     Foreground = new SolidColorBrush(ColTextSub),
                     TextWrapping = TextWrapping.Wrap,
@@ -3753,7 +3830,7 @@ namespace CareyClash.App
 
             string defaultTw = AvailableDownloadDefault();
             var downloads = ChannelNodes(false);
-            // Top 5 Backup Recommendations: Japan > Singapore > US + 10-day stability weight
+            // Top 5 Backup Recommendations: Hong Kong > Japan > Singapore + 10-day stability weight
             List<RecommendedNode> top5ToShow = (_pinnedTop5 != null && _pinnedTop5.Count > 0)
                 ? _pinnedTop5
                 : NodeScorer.BuildTop5FromNodes(_nodes, defaultTw);
@@ -3761,7 +3838,7 @@ namespace CareyClash.App
             top5ToShow = top5ToShow.FindAll(r => r.Name != defaultTw && downloads.Exists(n => n.Name == r.Name));
             if (top5ToShow.Count > 0)
             {
-                _nodesListStack.Children.Add(CreateGroupHeader("★ 备选推荐 Top 5（自定义地区排序 · 10日加权）"));
+                _nodesListStack.Children.Add(CreateGroupHeader("★ 备选推荐 Top 5（香港 › 日本 › 新加坡 · 10日加权）"));
                 var recCard = CreateIosGroupCard();
                 var recStack = new StackPanel();
                 recCard.Child = recStack;
@@ -3777,7 +3854,7 @@ namespace CareyClash.App
             }
 
             // All Airport Nodes
-            _nodesListStack.Children.Add(CreateGroupHeader("全部下载代理通道节点"));
+            _nodesListStack.Children.Add(CreateGroupHeader("全部下载通道节点"));
             var allCard = CreateIosGroupCard();
             var allStack = new StackPanel();
             allCard.Child = allStack;
@@ -3992,7 +4069,8 @@ namespace CareyClash.App
 
         protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
         {
-            if (!_isExiting) { e.Cancel = true; Hide(); return; }
+            if (!_isExiting) { e.Cancel = true; CollapseToTray(false); return; }
+            if (_glass != null) { _glass.Dispose(); _glass = null; }
             SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
             if (_pollTimer != null) _pollTimer.Stop();
             if (_trayIcon != null) _trayIcon.Visible = false;

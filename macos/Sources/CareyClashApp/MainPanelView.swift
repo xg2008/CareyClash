@@ -10,7 +10,12 @@ struct MainPanelView: View {
         ZStack {
             // Main Rounded Apple Glass Shell
             ZStack(alignment: .top) {
-                theme.bg
+                if vm.settings.themeMode == "glass" {
+                    PanelGlass().allowsHitTesting(false)
+                    theme.bg.opacity(0.52)
+                } else {
+                    theme.bg
+                }
 
                 // Soft Top Ambient Glow
                 RadialGradient(
@@ -27,7 +32,7 @@ struct MainPanelView: View {
                 .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
-                    // Row 0: Header Bar
+                    // Row 0: Header Bar (drag handle for borderless window)
                     HStack {
                         Spacer()
                         Text(vm.settings.subscriptionName)
@@ -36,6 +41,8 @@ struct MainPanelView: View {
                             .lineLimit(1)
                         Spacer()
                     }
+                    .contentShape(Rectangle())
+                    .background(WindowDragHandle())
                     .overlay(alignment: .trailing) {
                         HStack(spacing: 6) {
                             headerCircleButton(
@@ -153,5 +160,36 @@ struct MainPanelView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .buttonStyle(.plain)
+    }
+}
+
+private struct PanelGlass: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.blendingMode = .behindWindow
+        view.material = .hudWindow
+        view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = 22
+        view.layer?.masksToBounds = true
+        return view
+    }
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        view.layer?.cornerRadius = 22
+        view.layer?.masksToBounds = true
+    }
+}
+
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DraggableHeaderView()
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DraggableHeaderView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }

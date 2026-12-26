@@ -6,41 +6,33 @@ namespace CareyClash.App
 {
     static class Program
     {
-        private static Mutex _singleInstanceMutex;
-
         [STAThread]
         static void Main(string[] args)
         {
-            bool createdNew;
-            _singleInstanceMutex = new Mutex(true, "CareyClash_SingleInstance_Mutex_V2", out createdNew);
-            if (!createdNew)
+            bool silent = Array.Exists(args, a => string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase));
+            bool first;
+            using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, "CareyClash_Toggle_V104"))
+            using (var mutex = new Mutex(true, "CareyClash_SingleInstance_Mutex_V2", out first))
             {
-                var tmpApp = new Application();
-                ModalTheme.ShowAppleAlert("CareyClash", "CareyClash 已在后台托盘运行，请点击任务栏右下角图标打开。", false, false);
-                return;
-            }
-
-            bool silent = false;
-            if (args != null)
-            {
-                foreach (string a in args)
+                if (!first)
                 {
-                    if (string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase))
-                    {
-                        silent = true;
-                        break;
-                    }
+                    if (!silent) toggle.Set();
+                    return;
                 }
-            }
 
-            var app = new Application();
-            app.ShutdownMode = ShutdownMode.OnExplicitShutdown;
-            var win = new MainWindow(silent);
-            if (!silent)
-            {
-                win.Show();
+                var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                var win = new MainWindow(silent);
+                var listener = ThreadPool.RegisterWaitForSingleObject(toggle, delegate
+                {
+                    if (!app.Dispatcher.HasShutdownStarted) app.Dispatcher.BeginInvoke(new Action(win.TogglePanel));
+                }, null, Timeout.Infinite, false);
+                try
+                {
+                    if (!silent) win.Show();
+                    app.Run();
+                }
+                finally { listener.Unregister(null); }
             }
-            app.Run();
         }
     }
 }

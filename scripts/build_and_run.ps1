@@ -1,9 +1,9 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
 Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "  CareyClash Open-Source v1.02 Build & Launch (Zero-Leak Dual-Channel) " -ForegroundColor Cyan
+Write-Host "  CareyClash OpenSource v1.04 Build & Launch (Zero-Leak Dual-Channel) " -ForegroundColor Cyan
 Write-Host "==========================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -41,7 +41,7 @@ $svc = Get-Service -Name "CareyClashService" -ErrorAction SilentlyContinue
 if ($svc -and $svc.Status -eq "Running") {
     $svcRunning = $true
     if ($isAdmin) {
-        Write-Host "[1/3] Stopping CareyClashService to update v1.02 binary ..." -ForegroundColor Yellow
+        Write-Host "[1/3] Stopping CareyClashService to update v1.04 binary ..." -ForegroundColor Yellow
         Stop-Service -Name "CareyClashService" -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 800
         $svc = Get-Service -Name "CareyClashService" -ErrorAction SilentlyContinue
@@ -66,13 +66,13 @@ if (-not $svcRunning) {
     if ($svcWasRunning) {
         Write-Host "[1/3] Restarting CareyClashService ..." -ForegroundColor Yellow
         Start-Service -Name "CareyClashService" -ErrorAction SilentlyContinue
-        Write-Host "[OK] CareyClashService restarted with v1.02 binary." -ForegroundColor Green
+        Write-Host "[OK] CareyClashService restarted with v1.04 binary." -ForegroundColor Green
     }
 } else {
     Write-Host "[WARN] CareyClashService is running; right-click bat -> Run as Administrator to update service binary." -ForegroundColor Yellow
 }
 
-Write-Host "[2/3] Compiling CareyClash.exe (WPF v1.02 Dual-Channel UI) ..." -ForegroundColor Yellow
+Write-Host "[2/3] Compiling CareyClash.exe (WPF v1.04 Dual-Channel UI) ..." -ForegroundColor Yellow
 $appArgs = @(
     "/nologo", "/codepage:65001", "/optimize+", "/target:winexe", "/out:CareyClash.exe",
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll",
@@ -81,8 +81,14 @@ $appArgs = @(
     "/r:$wpfDir\PresentationCore.dll",
     "/r:$wpfDir\WindowsBase.dll",
     "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
-    "src\App\CoreClient.cs", "src\App\AlertWindow.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
+    "src\App\DeskGlass.cs", "src\App\GlassBlur.cs", "src\App\PanelWindow.cs",
+    "src\App\CoreClient.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
 )
+$appArgs += @("/r:System.Runtime.WindowsRuntime.dll", "/r:System.Runtime.InteropServices.WindowsRuntime.dll",
+    "/r:System.Numerics.dll", "/r:System.Numerics.Vectors.dll", "/r:System.Runtime.dll")
+foreach ($namespace in @("UI", "Foundation", "Graphics", "System")) {
+    $appArgs += "/r:$env:SystemRoot\System32\WinMetadata\Windows.$namespace.winmd"
+}
 $logoPng = Join-Path $RootDir "assets\careyclash_logo.png"
 if (Test-Path $logoPng) {
     $appArgs = @("/resource:$logoPng,careyclash_logo.png") + $appArgs
@@ -96,7 +102,7 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host "[ERROR] Failed to compile CareyClash.exe" -ForegroundColor Red
     exit 1
 }
-Write-Host "[OK] CareyClash.exe v1.02 compiled." -ForegroundColor Green
+Write-Host "[OK] CareyClash.exe v1.04 compiled." -ForegroundColor Green
 
 $coreExe = Join-Path $RootDir "core\mihomo.exe"
 if (-not (Test-Path $coreExe)) {

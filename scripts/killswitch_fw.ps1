@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet("enable", "disable", "status")]
     [string]$Action = "status"
 )
@@ -85,9 +85,13 @@ if ($Action -eq "enable") {
         "172.16.0.0/12",
         "192.168.0.0/16",
         "169.254.0.0/16",
-        "100.64.0.0/10"
+        "100.64.0.0/10",
+        "fd7a:115c:a1e0::/48",
+        "198.18.0.0/15"
     )
     New-NetFirewallRule -DisplayName "CareyClash KS - Allow LAN & Tailscale Subnets" -Group $RuleGroup -Direction Outbound -Action Allow -RemoteAddress $lanAndTailscale -Profile Any | Out-Null
+
+    New-NetFirewallRule -DisplayName "CareyClash KS - Allow CareyClashTUN Outbound" -Group $RuleGroup -Direction Outbound -Action Allow -InterfaceAlias "CareyClashTUN" -Profile Any | Out-Null
 
     # 5. Allow DHCP (UDP 67-68)
     New-NetFirewallRule -DisplayName "CareyClash KS - Allow DHCP" -Group $RuleGroup -Direction Outbound -Action Allow -Protocol UDP -RemotePort @("67", "68") -Profile Any | Out-Null
@@ -107,6 +111,11 @@ if ($Action -eq "enable") {
             $addedTs += $tsPath
         }
     }
+
+    # 6b. Allow Tailscale WireGuard UDP 41641 outbound & narrow Tailscale Emergency TCP 29092 inbound
+    New-NetFirewallRule -DisplayName "CareyClash KS - Allow Tailscale WireGuard UDP 41641" -Group $RuleGroup -Direction Outbound -Action Allow -Protocol UDP -RemotePort 41641 -Profile Any | Out-Null
+    New-NetFirewallRule -DisplayName "CareyClash KS - Allow Tailscale WireGuard Local UDP 41641" -Group $RuleGroup -Direction Outbound -Action Allow -Protocol UDP -LocalPort 41641 -Profile Any | Out-Null
+    New-NetFirewallRule -DisplayName "CareyClash KS - Allow Tailscale Emergency TCP 29092" -Group $RuleGroup -Direction Inbound -Action Allow -Protocol TCP -LocalPort 29092 -RemoteAddress "100.64.0.0/10" -Profile Any | Out-Null
 
     # 7. Explicitly block public IPv6 outbound (2000::/3) to prevent IPv6 bypass leaks
     New-NetFirewallRule -DisplayName "CareyClash KS - Block Public IPv6" -Group $RuleGroup -Direction Outbound -Action Block -RemoteAddress "2000::/3" -Profile Any | Out-Null

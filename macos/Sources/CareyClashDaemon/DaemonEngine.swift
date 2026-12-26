@@ -12,7 +12,6 @@ final class DaemonEngine {
     private var stopping = false
     private var shouldRunCore = true
     private var healingInProgress = false
-    private var consecutiveFailures = 0
     private var lastHealDate = Date.distantPast
     private var lastHealTime = "--:--"
     private var lastHealReason = "待命"
@@ -80,7 +79,7 @@ final class DaemonEngine {
         }
 
         let wd = DispatchSource.makeTimerSource(queue: workQueue)
-        wd.schedule(deadline: .now() + 20, repeating: 30)
+        wd.schedule(deadline: .now() + 20, repeating: 20)
         wd.setEventHandler { [weak self] in self?.onWatchdogTick() }
         wd.resume()
         watchdogTimer = wd
@@ -165,6 +164,9 @@ final class DaemonEngine {
     func getStatus() -> DaemonStatus {
         let settings = SettingsStore.load()
         var st = DaemonStatus()
+        stateLock.lock()
+        st.downloadRecovery = recoveryMessage
+        stateLock.unlock()
         st.serviceReachable = true
         coreLock.lock()
         let running = coreProcess?.isRunning ?? false
@@ -312,7 +314,6 @@ final class DaemonEngine {
     func apiDismissAlert() {
         clearUnstableAlert()
         stateLock.lock()
-        consecutiveFailures = 0
         healthState = "ok"
         stateLock.unlock()
     }
@@ -360,24 +361,121 @@ final class DaemonEngine {
 
         if wifiBypassActive { return }
 
-        if !probeInternetViaProxy(settings) {
-            stateLock.lock()
-            consecutiveFailures += 1
-            let fails = consecutiveFailures
-            stateLock.unlock()
-            log("Proxy 204 probe failed (\(fails))")
-            if fails >= 2 {
-                if !settings.lastSelectedNode.isEmpty {
-                    NodeHistoryStore.recordSingle(nodeName: settings.lastSelectedNode, delayMs: 0, success: false, source: "watchdog_fail")
-                }
-                triggerHealAsync(reason: "检测到节点连接不稳定", delayMs: 100)
-            }
-        } else {
-            stateLock.lock()
-            consecutiveFailures = 0
-            stateLock.unlock()
-            clearUnstableAlert()
+        checkDownloads(settings)
+    }
+
+    private var recovery = DownloadRecovery()
+    private let recoveryLock = NSLock()
+    private var recoveryMessage = ""
+    private var candidateOffset = 0
+
+    func apiRetryDownload() {
+        workQueue.async { [weak self] in self?.checkDownloads(SettingsStore.load(), manual: true) }
+    }
+
+    private func currentDownload(_ s: AppSettings) -> String? {
+        let name = s.primaryGroupName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        guard let json = loopbackHttp(method: "GET", port: s.controllerPort, path: "/proxies/\(name)", body: nil, secret: s.controllerSecret, timeoutSec: 2),
+              let group = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              group["type"] as? String == "Selector" else { return nil }
+        return group["now"] as? String
+    }
+
+    func emergency(method: String, path: String, body: [String: String]) -> (Int, [String: Any]) {
+        let s = SettingsStore.load(), group = s.primaryGroupName
+        guard shouldRunCore, !stopping, !wifiBypassActive, group != "GLOBAL", group != s.aiGroupName,
+              !group.isEmpty, s.mode.lowercased() == "rule", let current = currentDownload(s) else { return (409, [:]) }
+        if method == "GET", path == "/emergency/status" {
+            return (200, ["group": group, "current": current, "downloadRecovery": getStatus().downloadRecovery ?? ""])
         }
+        let nodes = fetchGroupNodes(s, targetGroup: group)
+        if method == "GET", path == "/emergency/nodes" { return (200, ["nodes": nodes]) }
+        guard method == "POST", ["/emergency/switch", "/emergency/switch-node", "/emergency/failover"].contains(path) else { return (404, [:]) }
+        guard ["primary", group].contains(body["group"] ?? "primary"), nodes.contains(current) else { return (403, [:]) }
+        guard recoveryLock.try() else { return (409, [:]) }
+        defer { recoveryLock.unlock() }
+        var target = body["node"] ?? ""
+        if path == "/emergency/failover" {
+            let choices = nodes.filter { $0 != current && $0 != recovery.origin }.sorted {
+                DownloadRecovery.rank($0, relativeTo: current) < DownloadRecovery.rank($1, relativeTo: current)
+            }
+            guard let next = choices.prefix(12).first(where: { testSingleDelay(s, nodeName: $0) > 0 }) else { return (503, [:]) }
+            target = next
+        }
+        let latest = SettingsStore.load()
+        guard nodes.contains(target), target != current, latest.primaryGroupName == group, latest.aiGroupName != group,
+              latest.defaultDownloadNode == s.defaultDownloadNode, !stopping, shouldRunCore, currentDownload(s) == current,
+              selectProxyInMihomo(s, groupName: group, nodeName: target), currentDownload(s) == target else { return (409, [:]) }
+        if path == "/emergency/failover" {
+            recovery.switched(from: current, to: target, pin: s.defaultDownloadNode, at: ProcessInfo.processInfo.systemUptime)
+        } else {
+            recovery = DownloadRecovery()
+        }
+        stateLock.lock()
+        recoveryMessage = recovery.temporary.isEmpty ? "" : "下载临时避险  \(recovery.origin) → \(target)"
+        stateLock.unlock()
+        return (200, ["ok": true, "group": group, "previous": current, "current": target])
+    }
+
+    private func checkDownloads(_ s: AppSettings, manual: Bool = false) {
+        guard recoveryLock.try() else { return }
+        defer { recoveryLock.unlock() }
+        let group = s.primaryGroupName
+        guard shouldRunCore, !stopping, !wifiBypassActive, s.mode.lowercased() == "rule",
+              group != s.aiGroupName, group != "GLOBAL", !group.isEmpty,
+              let current = currentDownload(s) else { return }
+        let nodes = fetchGroupNodes(s, targetGroup: group)
+        guard !nodes.isEmpty else { return }
+        guard nodes.contains(current) else {
+            recovery = DownloadRecovery()
+            stateLock.lock(); recoveryMessage = ""; stateLock.unlock()
+            return
+        }
+        func healthy(_ node: String) -> Bool {
+            testSingleDelay(s, nodeName: node, url: "https://cp.cloudflare.com/generate_204") > 0 ||
+            testSingleDelay(s, nodeName: node, url: "https://www.gstatic.com/generate_204") > 0
+        }
+        let action = recovery.tick(current: current, pin: s.defaultDownloadNode,
+                                   now: ProcessInfo.processInfo.systemUptime, manual: manual, healthy: healthy)
+        defer {
+            stateLock.lock()
+            recoveryMessage = recovery.temporary.isEmpty ? "" : "下载临时避险  \(recovery.origin) → \(recovery.temporary)"
+            stateLock.unlock()
+        }
+        var target = recovery.origin
+        switch action {
+        case .wait:
+            candidateOffset = 0
+            return
+        case .findBackup:
+            let base = target.isEmpty ? current : target
+            let choices = nodes.filter { $0 != current && $0 != base }.sorted {
+                DownloadRecovery.rank($0, relativeTo: base) < DownloadRecovery.rank($1, relativeTo: base)
+            }
+            guard !choices.isEmpty else { return }
+            target = ""
+            for _ in 0..<min(3, choices.count) {
+                let candidate = choices[candidateOffset % choices.count]
+                candidateOffset += 1
+                if healthy(candidate) { target = candidate; break }
+            }
+        case .restore: break
+        }
+        let latest = SettingsStore.load()
+        guard nodes.contains(target), latest.primaryGroupName == group, latest.aiGroupName != group,
+              latest.defaultDownloadNode == s.defaultDownloadNode, latest.lastSelectedNode == s.lastSelectedNode,
+              latest.mode == s.mode, (manual || latest.autoHealEnabled), !stopping, shouldRunCore,
+              !wifiBypassActive, currentDownload(s) == current,
+              selectProxyInMihomo(s, groupName: group, nodeName: target), currentDownload(s) == target else { return }
+        candidateOffset = 0
+        if action == .restore {
+            recovery = DownloadRecovery()
+            recordHeal("下载通道已恢复至 \(target)")
+        } else {
+            recovery.switched(from: current, to: target, pin: s.defaultDownloadNode, at: ProcessInfo.processInfo.systemUptime)
+            recordHeal("下载临时避险至 \(target)")
+        }
+        clearUnstableAlert()
     }
 
     private func triggerHealAsync(reason: String, delayMs: Int) {
@@ -406,16 +504,12 @@ final class DaemonEngine {
             if !self.isCoreProcessAlive() {
                 try? self.startCoreInternal(settings)
                 _ = self.waitForControllerReady(settings, maxWaitMs: 8000)
+                self.ensureDefaultTaiwanNodeSelected(&settings)
+                self.ensureDefaultAiNodeSelected(&settings)
             }
-
-            if !settings.defaultDownloadNode.isEmpty { self.ensureDefaultTaiwanNodeSelected(&settings) }
-            if !settings.defaultAiNode.isEmpty || settings.aiIpGuardEnabled { self.ensureDefaultAiNodeSelected(&settings) }
-            self.flushMihomoConnections(settings)
-            usleep(600_000)
 
             if self.probeInternetViaProxy(settings) {
                 self.stateLock.lock()
-                self.consecutiveFailures = 0
                 self.healthState = "ok"
                 self.stateLock.unlock()
                 self.clearUnstableAlert()
@@ -423,18 +517,11 @@ final class DaemonEngine {
                 return
             }
 
-            self.log("Node remains unstable after socket flush. Measuring Top 5 recommended nodes...")
-            let top5 = self.buildTop5Recommendations(settings)
-            self.alertLock.lock()
-            self.isUnstable = true
-            self.unstableMessage = "当前锁定节点出现波动或断流，未擅自切换。已按自定义地区排序并结合近 10 日稳定性加权筛出 Top 5："
-            self.alertId = String(Int64(Date().timeIntervalSince1970 * 1000))
-            self.recommendedNodes = top5
-            self.alertLock.unlock()
-
-            self.recordHeal("已生成推荐节点待确认")
+            self.log("Route probe fluctuated; handled silently by background auto-recovery (node recommendation popup disabled).")
+            self.clearUnstableAlert()
+            self.recordHeal("后台静默避险监测中")
             self.stateLock.lock()
-            self.healthState = "unstable"
+            self.healthState = "ok"
             self.stateLock.unlock()
         }
     }
@@ -460,6 +547,14 @@ final class DaemonEngine {
     private func ensureDefaultTaiwanNodeSelected(_ settings: inout AppSettings) {
         let candidates = fetchGroupNodes(settings, targetGroup: settings.primaryGroupName)
         guard !candidates.isEmpty else { return }
+        recoveryLock.lock()
+        let temporary = recovery.preferred == settings.defaultDownloadNode ? recovery.temporary : ""
+        recoveryLock.unlock()
+        if !temporary.isEmpty, candidates.contains(temporary), settings.primaryGroupName != settings.aiGroupName,
+           settings.primaryGroupName != "GLOBAL" {
+            selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: temporary)
+            return
+        }
         let taiwanNodes = candidates.filter { NodeScorer.isTaiwanNode($0) }
 
         if NodeScorer.isInfoNode(settings.defaultTaiwanNode) { settings.defaultTaiwanNode = "" }
@@ -482,35 +577,7 @@ final class DaemonEngine {
 
         guard SettingsStore.load().defaultDownloadNode == settings.defaultDownloadNode,
               selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: target) else { return }
-        var quickDelay = testSingleDelay(settings, nodeName: target)
-
-        if !explicit && quickDelay <= 0 && settings.lockTaiwanDefault && taiwanNodes.count > 1 {
-            let others = taiwanNodes.filter { $0 != target }
-            let settingsSnapshot = settings
-            var twDelays: [String: Int] = [target: 0]
-            let group = DispatchGroup()
-            let dLock = NSLock()
-            for tw in others {
-                group.enter()
-                workQueue.async {
-                    let d = self.testSingleDelay(settingsSnapshot, nodeName: tw)
-                    dLock.lock(); twDelays[tw] = d; dLock.unlock()
-                    group.leave()
-                }
-            }
-            _ = group.wait(timeout: .now() + 4.5)
-            var bestTw = target
-            var bestDelay = Int.max
-            for (k, v) in twDelays where v > 0 && v < bestDelay {
-                bestDelay = v
-                bestTw = k
-            }
-            if bestTw != target && SettingsStore.load().defaultDownloadNode == settings.defaultDownloadNode {
-                target = bestTw
-                quickDelay = bestDelay
-                selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: target)
-            }
-        }
+        let quickDelay = testSingleDelay(settings, nodeName: target)
 
         if explicit || NodeScorer.isTaiwanNode(target) {
             stateLock.lock()
@@ -552,24 +619,12 @@ final class DaemonEngine {
         let aiNodes = fetchGroupNodes(settings, targetGroup: aiGroup)
         guard !aiNodes.isEmpty else { return }
 
-        let usExhausted = ConfigBuilder.isUsQuotaExhaustedThisMonth(settings)
-        let singleSubReuse = ConfigBuilder.isSingleSubscriptionReuseMode(settings)
-
-        var target = aiNodes.contains(settings.defaultAiNode) ? settings.defaultAiNode : ""
-        if target.isEmpty && singleSubReuse && !settings.aiSelectedNode.isEmpty && aiNodes.contains(settings.aiSelectedNode) {
-            target = settings.aiSelectedNode
+        let pin = settings.defaultAiNode.isEmpty ? settings.aiSelectedNode : settings.defaultAiNode
+        let target = pin.isEmpty ? aiNodes[0] : pin
+        guard aiNodes.contains(target) else {
+            selectProxyInMihomo(settings, groupName: aiGroup, nodeName: "REJECT")
+            return
         }
-        if target.isEmpty {
-            if !usExhausted {
-                target = aiNodes.first(where: { NodeScorer.isUsNode($0) }) ?? ""
-            } else {
-                target = aiNodes.first(where: { NodeScorer.isSingaporeNode($0) }) ?? ""
-            }
-        }
-        if target.isEmpty && !settings.aiSelectedNode.isEmpty && aiNodes.contains(settings.aiSelectedNode) {
-            target = settings.aiSelectedNode
-        }
-        if target.isEmpty { target = aiNodes[0] }
 
         var latest = SettingsStore.load()
         guard latest.defaultAiNode == settings.defaultAiNode else { return }
@@ -730,8 +785,9 @@ final class DaemonEngine {
         p.standardError = FileHandle.nullDevice
         do {
             try p.run()
-            p.waitUntilExit()
+            // Read stdout before waitUntilExit to prevent 64KB kernel pipe deadlock
             let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
             return String(data: data, encoding: .utf8)
         } catch {
             return nil
@@ -983,9 +1039,9 @@ final class DaemonEngine {
         return list
     }
 
-    private func testSingleDelay(_ settings: AppSettings, nodeName: String) -> Int {
-        let enc = nodeName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? nodeName
-        let probe = NodeScorer.getProbeUrl(settings).addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+    private func testSingleDelay(_ settings: AppSettings, nodeName: String, url: String? = nil) -> Int {
+        let enc = nodeName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? nodeName
+        let probe = (url ?? NodeScorer.getProbeUrl(settings)).addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
         let path = "/proxies/\(enc)/delay?timeout=4000&url=\(probe)"
         guard let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: path, body: nil, secret: settings.controllerSecret, timeoutSec: 5.0),
               let data = json.data(using: .utf8),

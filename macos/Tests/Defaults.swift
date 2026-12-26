@@ -16,7 +16,7 @@ guard ProcessInfo.processInfo.environment["CAREYCLASH_DATA_DIR"]?.contains("/.bu
 }
 var settings = try decode("{}")
 check(settings.privateProfileEnabled == AppSettings.isPrivateEdition)
-check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.02 · 私有配置" : "v1.02 · 公开版"))
+check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.04 · 私有配置" : "v1.04 · 公开版"))
 check(settings.defaultAiNode.isEmpty && settings.defaultDownloadNode.isEmpty)
 let legacy = try decode(#"{"DefaultTaiwanNode":"legacy","SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","UsQuotaExhaustedMonth":"2020-03"}"#)
 check(legacy.defaultDownloadNode == "legacy" && legacy.privateProfileEnabled)
@@ -25,7 +25,7 @@ check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":""}"#).defau
 check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":"new"}"#).defaultTaiwanNode == "new")
 check(try decode(#"{"DefaultAiNode":"demo","PrivateProfileEnabled":false}"#).privateProfileEnabled == false)
 let windows = try decode(#"{"DefaultAiNode":"A","DefaultDownloadNode":"B","PrivateProfileEnabled":true,"SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","GitHubRepo":"obsolete"}"#)
-check(windows.versionLabel == "v1.02 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
+check(windows.versionLabel == "v1.04 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
 check(SettingsStore.save(windows))
 check(SettingsStore.load() == windows)
 try #"{"defaultAiNode":"x","defaultTaiwanNode":"y","privateProfileEnabled":true,"subscriptionUrl":"z"}"#.write(toFile: AppPaths.settingsPath, atomically: true, encoding: .utf8)
@@ -46,6 +46,7 @@ check(settings.defaultDownloadNode == settings.lastSelectedNode && settings.defa
 check(!ProxyNodeInfo(name: "DIRECT").isRealNode && !ProxyNodeInfo(name: "REJECT").isRealNode)
 check(!ProxyNodeInfo(name: "group", type: "LoadBalance").isRealNode && !ProxyNodeInfo(name: "剩余流量").isRealNode)
 settings.tunEnabled = false
+settings.googleLandingSubUrl = ""
 let base = """
 proxies:
   - {name: node-A, type: http, server: 192.0.2.1, port: 8001}
@@ -100,4 +101,46 @@ _ = try ConfigBuilder.buildRuntimeConfig(uri, settings: &settings)
 let rendered = try String(contentsOfFile: AppPaths.runtimeConfigPath, encoding: .utf8)
 check(rendered.contains("name: CareyProxy\n    type: select\n    proxies:\n      - \"node-B\""))
 check(rendered.contains("name: \"CareyAI\"\n    type: select\n    proxies:\n      - \"node-C\""))
+for config in [yaml, rendered] {
+    check(config.contains("MATCH,CareyAI") && !config.contains("MATCH,CareyProxy"))
+    check(config.contains("release-assets.githubusercontent.com,CareyProxy") && config.contains("docker.io,CareyProxy") && config.contains("cdn-lfs.hf.co,CareyProxy"))
+    check(!config.contains("youtube.com,CareyProxy") && !config.contains("tiktok.com,CareyProxy") && config.contains("huggingface.co,CareyAI"))
+    check(config.contains("DOMAIN-SUFFIX,t3coderelay.com,DIRECT") && config.contains("+.t3coderelay.com"))
+    check(config.contains("fd7a:115c:a1e0::/48") && config.contains("dns-query#CareyAutoFailover"))
+    check(config.contains("interval: 20\n    timeout: 3000\n    lazy: false"))
+    check(config.range(of: "100.64.0.0/10,DIRECT")!.lowerBound < config.range(of: "DST-PORT,443")!.lowerBound)
+}
+settings.defaultAiNode = "missing"
+check(try render(flow).contains("name: \"CareyAI\"\n    type: select\n    proxies:\n      - REJECT"))
+settings.googleLandingSubUrl = "https://example.invalid"
+do { _ = try render(flow); check(false) } catch { check(true) }
+settings.defaultAiNode = "SG-1"
+settings.enableHighAvailRelay = true
+settings.enableAiChainRelay = true
+try "proxies:\n  - {name: SG-1, type: http, server: 192.0.2.4, port: 8004}\n".write(toFile: AppPaths.googleSubPath, atomically: true, encoding: .utf8)
+let dual = try render(block)
+check(dual.contains("dialer-proxy: \"CareyRelay\"") && dual.contains("dns-query#CareyRelay"))
+check(dual.contains("MATCH,CareyAI") && dual.contains("      - \"SG-1\"\n      - REJECT"))
+check(DownloadRecovery.rank("TW 02", relativeTo: "TW 01") < DownloadRecovery.rank("HK 01", relativeTo: "TW 01"))
+check(DownloadRecovery.rank("HK 01", relativeTo: "TW 01") < DownloadRecovery.rank("JP 01", relativeTo: "TW 01"))
+check(DownloadRecovery.rank("JP 01", relativeTo: "TW 01") < DownloadRecovery.rank("SG 01", relativeTo: "TW 01"))
+check(DownloadRecovery.rank("SG 01", relativeTo: "TW 01") < DownloadRecovery.rank("US 01", relativeTo: "TW 01"))
+check(NodeScorer.isHongKongNode("香港 01") && !NodeScorer.isClaudeFriendly("香港 01"))
+var recovery = DownloadRecovery()
+func tick(_ t: Double, _ ok: Bool, _ current: String = "TW 01", manual: Bool = false) -> DownloadRecovery.Action {
+    recovery.tick(current: current, pin: "TW 01", now: t, manual: manual, healthy: { $0 == "TW 01" ? ok : true })
+}
+check(tick(0, false) == .wait && tick(20, false) == .wait)
+check(tick(40, true) == .wait && tick(60, false) == .wait && tick(80, false) == .wait)
+check(tick(100, false) == .findBackup)
+recovery.switched(from: "TW 01", to: "TW 02", pin: "TW 01", at: 100)
+for t in [159,160,219,220,280,340,400] { check(tick(Double(t), t != 280, "TW 02") == .wait) }
+check(tick(460, true, "TW 02") == .restore)
+check(tick(461, false, "TW 02", manual: true) == .wait)
+check(tick(462, true, "TW 02", manual: true) == .restore)
+check(tick(463, true, "JP 01") == .wait && recovery.temporary.isEmpty)
+recovery.switched(from: "TW 01", to: "TW 02", pin: "TW 01", at: 500)
+recovery.switched(from: "TW 02", to: "JP 01", pin: "TW 01", at: 560)
+check(recovery.origin == "TW 01")
+check(recovery.tick(current: "JP 01", pin: "JP 01", now: 800, manual: false, healthy: { _ in true }) == .wait && recovery.origin.isEmpty)
 print("PASS \(count) checks, \(AppSettings.editionTag)")

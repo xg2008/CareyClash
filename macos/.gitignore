@@ -1,0 +1,6 @@
+.build/
+.swiftpm/
+Release/
+Core/
+Data/
+.DS_Store

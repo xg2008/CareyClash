@@ -13,6 +13,11 @@ android/.gradle/
 android/build/
 android/app/build/
 android/app/libs/*.aar
+macos/.build/
+macos/.swiftpm/
+macos/Core/
+macos/Data/
+macos/Release/
 android/app/src/main/jniLibs/
 android/app/src/main/assets/mihomo/
 android/local.properties

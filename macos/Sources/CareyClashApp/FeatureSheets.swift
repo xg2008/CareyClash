@@ -851,7 +851,7 @@ private struct DisclaimerSheetBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("CareyClash-Mac \(AppSettings.editionTag) v\(AppSettings.appVersion)")
+            Text("CareyClash-Mac \(vm.settings.versionLabel)")
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundColor(theme.textPrimary)
             Text("1. 本软件为基于 Mihomo (Clash Meta) 内核打造的轻量级 macOS 双通道代理配置与分流管理工具，不包含也不提供任何网络节点服务。")

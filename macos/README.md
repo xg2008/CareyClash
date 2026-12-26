@@ -13,6 +13,7 @@
 ## 核心特性
 
 - **双通道并行分流**：下载代理通道（`CareyProxy`）+ AI 代理通道（`CareyAI`），支持双订阅链式代理（`dialer-proxy`）与单订阅自动复用双通道防自环；内置 5 大独立分流模块，更新订阅不覆盖。
+- **双通道默认节点**　进入节点页，选择 AI 或下载通道，点「切换默认节点」。两次确认后保存。点普通节点行只切换当前节点。公开版更新沿用本机配置。
 - **macOS 系统级后台守护 (`LaunchDaemon`) + TUN 全接管**：开机优先拉起、异常秒重启、`NWPathMonitor` 网络切换自愈 + 休眠唤醒巡检；节点波动时弹窗问询（10 日稳定性加权 Top 5），绝不擅自切换导致 AI 封号。
 - **三段链路可视化诊断 + 多 VPN 冲突接管**：首页展示 `应用 → 核心 → 代理`，自动扫描 ClashX / Clash Verge / FlClash / Surge / sing-box / Hiddify / V2rayU 等冲突进程并一键清理夺回接管。
 - **8 项 Claude / AI 环境质检**：出口地区、固定节点锁、TUN、严格路由、`networksetup` 系统代理关闭、QUIC 屏蔽、`LaunchDaemon` 守护状态，以及 macOS Chrome / Edge / Brave / Vivaldi / Firefox 安全 DNS (DoH) 扫描与官方策略一键关闭。

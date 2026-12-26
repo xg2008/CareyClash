@@ -83,6 +83,7 @@ public enum ConfigBuilder {
     }
 
     public static func importFromTextOrUrl(_ input: String, settings: inout AppSettings) throws -> (nodeCount: Int, summary: String) {
+        let beforeImport = SettingsStore.load()
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw ConfigBuilderError.emptyInput }
 
@@ -139,6 +140,14 @@ public enum ConfigBuilder {
                 try? FileManager.default.removeItem(atPath: AppPaths.googleSubPath)
             }
             throw error
+        }
+        // Downloading a subscription can outlive a default change made in the node panel.
+        let latest = SettingsStore.load()
+        if latest.defaultAiNode != beforeImport.defaultAiNode {
+            settings.setDefaultNode(latest.defaultAiNode, ai: true)
+        }
+        if latest.defaultDownloadNode != beforeImport.defaultDownloadNode {
+            settings.setDefaultNode(latest.defaultDownloadNode, ai: false)
         }
         SettingsStore.save(settings)
 
@@ -201,6 +210,7 @@ public enum ConfigBuilder {
     }
 
     public static func buildRuntimeConfig(_ rawContent: String, settings: inout AppSettings) throws -> Int {
+        if !settings.defaultDownloadNode.isEmpty { settings.defaultTaiwanNode = settings.defaultDownloadNode }
         AppPaths.ensureOfflineGeoAssets()
         var content = rawContent.trimmingCharacters(in: .whitespacesAndNewlines)
         if looksLikeClashYaml(content) {
@@ -260,7 +270,7 @@ public enum ConfigBuilder {
         sb += "  - name: CareyProxy\n"
         sb += "    type: select\n"
         sb += "    proxies:\n"
-        for n in nodeNames { sb += "      - \(yamlQuote(n))\n" }
+        for n in prioritizing(settings.defaultDownloadNode, in: nodeNames) { sb += "      - \(yamlQuote(n))\n" }
         sb += "      - DIRECT\n"
 
         sb += "rules:\n"
@@ -493,6 +503,11 @@ public enum ConfigBuilder {
         return cand
     }
 
+    static func prioritizing(_ preferred: String, in names: [String]) -> [String] {
+        guard ProxyNodeInfo(name: preferred).isRealNode, names.contains(preferred) else { return names }
+        return [preferred] + names.filter { $0 != preferred }
+    }
+
     private static func appendAiProxyGroup(
         _ sb: inout String,
         settings: AppSettings,
@@ -520,12 +535,18 @@ public enum ConfigBuilder {
         sb += "  - name: \(yamlQuote(aiGroup))\n"
         sb += "    type: select\n"
         sb += "    proxies:\n"
-        for gn in ordered { sb += "      - \(yamlQuote(gn))\n" }
-        sb += "      - REJECT\n"
+        if settings.aiIpGuardEnabled { sb += "      - REJECT\n" }
+        for gn in prioritizing(settings.defaultAiNode, in: ordered) { sb += "      - \(yamlQuote(gn))\n" }
+        if !settings.aiIpGuardEnabled { sb += "      - REJECT\n" }
         if hasDedicatedAi {
             sb += "      - \(yamlQuote(primaryGroup))\n"
         } else {
             sb += "      - DIRECT\n"
+        }
+        // Only the trace endpoint can reach a candidate before its IP has been verified.
+        if settings.aiIpGuardEnabled {
+            sb += "  - name: CareyGuardProbe\n    type: select\n    proxies:\n      - \(yamlQuote(primaryGroup))\n"
+            for node in sourceNodes { sb += "      - \(yamlQuote(node))\n" }
         }
     }
 
@@ -564,6 +585,10 @@ public enum ConfigBuilder {
 
         if settings.blockQuic {
             sb += "  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT\n"
+        }
+
+        if settings.aiIpGuardEnabled && aiGroup != primaryGroup {
+            sb += "  - DOMAIN,speed.cloudflare.com,CareyGuardProbe\n"
         }
 
         for r in settings.customRules {
@@ -709,6 +734,11 @@ public enum ConfigBuilder {
         let aiGroup = hasAiGroup ? aiGroupName : primaryGroup
 
         var keptBody = ""
+        var blockGroup = ""
+        var primaryListStart: String.Index?
+        var listIndent = 0
+        let preferred = mainNodeNames.contains(settings.defaultDownloadNode) ? settings.defaultDownloadNode : ""
+
         var skippingSection = false
         var injectedGoogleProxies = false
         var injectedAiGroup = false
@@ -752,11 +782,34 @@ public enum ConfigBuilder {
             }
 
             if activeListSection == "proxy-groups" {
+                let indent = leadingSpaces(outLine)
+                if !t.isEmpty && !t.hasPrefix("#") && indent <= listIndent && !t.hasPrefix("- ") {
+                    primaryListStart = nil
+                }
                 if t.hasPrefix("- {") {
-                    outLine = sanitizeFlowProxyGroupLine(outLine, primaryGroup: primaryGroup, settings: settings)
-                } else if t.hasPrefix("- ") && !t.lowercased().hasPrefix("- name:") {
+                    blockGroup = ""
+                    primaryListStart = nil
+                    outLine = sanitizeFlowProxyGroupLine(outLine, primaryGroup: primaryGroup, settings: settings, preferred: preferred)
+                } else if t.hasPrefix("- name:") {
+                    blockGroup = unquoteYaml(String(t.dropFirst(7)).trimmingCharacters(in: .whitespaces))
+                    primaryListStart = nil
+                } else if blockGroup == primaryGroup && t.hasPrefix("proxies:") {
+                    if t.contains("[") {
+                        outLine = sanitizeFlowProxyGroupLine(outLine, primaryGroup: primaryGroup, settings: settings, preferred: preferred)
+                    } else {
+                        listIndent = indent
+                        keptBody += outLine + "\n"
+                        primaryListStart = keptBody.endIndex
+                        continue
+                    }
+                } else if t.hasPrefix("- ") {
                     let itemName = unquoteYaml(String(t.dropFirst(2)).trimmingCharacters(in: .whitespaces))
                     if NodeScorer.isInfoNode(itemName) { continue }
+                    if let start = primaryListStart, !preferred.isEmpty, itemName == preferred {
+                        keptBody.insert(contentsOf: outLine + "\n", at: start)
+                        primaryListStart = nil
+                        continue
+                    }
                 }
             }
 
@@ -783,7 +836,7 @@ public enum ConfigBuilder {
         return proxyCount
     }
 
-    private static func sanitizeFlowProxyGroupLine(_ line: String, primaryGroup: String, settings: AppSettings) -> String {
+    private static func sanitizeFlowProxyGroupLine(_ line: String, primaryGroup: String, settings: AppSettings, preferred: String) -> String {
         guard let range = line.range(of: #"proxies\s*:\s*\[([^\]]*)\]"#, options: .regularExpression) else { return line }
         let matched = String(line[range])
         guard let lb = matched.firstIndex(of: "["), let rb = matched.lastIndex(of: "]") else { return line }
@@ -798,7 +851,7 @@ public enum ConfigBuilder {
         }.map { $0.trimmingCharacters(in: .whitespaces) }
         guard !cleaned.isEmpty else { return line }
 
-        let gname = extractFlowField(line, field: "name") ?? ""
+        let gname = extractFlowField(line, field: "name") ?? primaryGroup
         if gname == primaryGroup && settings.lockTaiwanDefault {
             var twPreferred: [String] = []
             var others: [String] = []
@@ -819,11 +872,16 @@ public enum ConfigBuilder {
             }
         }
 
+        if gname == primaryGroup && !preferred.isEmpty,
+           let index = cleaned.firstIndex(where: { unquoteYaml($0) == preferred }) {
+            let item = cleaned.remove(at: index)
+            cleaned.insert(item, at: 0)
+        }
         let rebuilt = prefix + cleaned.joined(separator: ", ") + "]"
         return line.replacingCharacters(in: range, with: rebuilt)
     }
 
-    private static func splitFlowYamlItems(_ raw: String) -> [String] {
+    public static func splitFlowYamlItems(_ raw: String) -> [String] {
         var list: [String] = []
         var cur = ""
         var inSingle = false
@@ -860,7 +918,7 @@ public enum ConfigBuilder {
             "external-controller: 127.0.0.1:\(settings.controllerPort)",
             "secret: \(yamlQuote(settings.controllerSecret))",
             "profile:",
-            "  store-selected: true",
+            "  store-selected: \(settings.aiIpGuardEnabled || !settings.defaultAiNode.isEmpty || !settings.defaultDownloadNode.isEmpty ? "false" : "true")",
             "  store-fake-ip: true",
             "dns:",
             "  enable: true",

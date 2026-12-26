@@ -12,6 +12,24 @@ public struct AppSettings: Codable, Equatable {
     public var googleLandingSubUrl: String = defaultGoogleSubUrl
     public var enableAiChainRelay: Bool = true
     public var aiGroupName: String = "CareyAI"
+    public var defaultAiNode: String = ""
+    public var defaultDownloadNode: String = ""
+    public var privateProfileEnabled: Bool = false
+    public var versionLabel: String {
+        "v\(Self.appVersion) · \(Self.isPrivateEdition || privateProfileEnabled ? "私有配置" : "公开版")"
+    }
+
+    public mutating func setDefaultNode(_ name: String, ai: Bool) {
+        if ai {
+            defaultAiNode = name
+            aiSelectedNode = name
+        } else {
+            defaultDownloadNode = name
+            defaultTaiwanNode = name
+            lastSelectedNode = name
+        }
+    }
+
     public var aiSelectedNode: String = ""
     public var usQuotaExhaustedMonth: String = ""
     public var rawConfigPath: String = ""
@@ -72,6 +90,9 @@ public struct AppSettings: Codable, Equatable {
         case googleLandingSubUrl = "GoogleLandingSubUrl"
         case enableAiChainRelay = "EnableAiChainRelay"
         case aiGroupName = "AiGroupName"
+        case defaultAiNode = "DefaultAiNode"
+        case defaultDownloadNode = "DefaultDownloadNode"
+        case privateProfileEnabled = "PrivateProfileEnabled"
         case aiSelectedNode = "AiSelectedNode"
         case usQuotaExhaustedMonth = "UsQuotaExhaustedMonth"
         case rawConfigPath = "RawConfigPath"
@@ -151,7 +172,7 @@ public struct AppSettings: Codable, Equatable {
         language = (try? c.decodeIfPresent(String.self, forKey: .language)) ?? d.language
         themeMode = (try? c.decodeIfPresent(String.self, forKey: .themeMode)) ?? d.themeMode
         autoUpdateEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .autoUpdateEnabled)) ?? d.autoUpdateEnabled
-        gitHubRepo = (try? c.decodeIfPresent(String.self, forKey: .gitHubRepo)) ?? d.gitHubRepo
+        gitHubRepo = d.gitHubRepo
         nodePriorityOrder = (try? c.decodeIfPresent(String.self, forKey: .nodePriorityOrder)) ?? d.nodePriorityOrder
 
         enableHighAvailRelay = (try? c.decodeIfPresent(Bool.self, forKey: .enableHighAvailRelay)) ?? d.enableHighAvailRelay
@@ -173,6 +194,15 @@ public struct AppSettings: Codable, Equatable {
         customSingleNodes = (try? c.decodeIfPresent([String].self, forKey: .customSingleNodes)) ?? []
         customRules = (try? c.decodeIfPresent([String].self, forKey: .customRules)) ?? []
 
+        defaultAiNode = (try? c.decode(String.self, forKey: .defaultAiNode)) ?? ""
+        defaultDownloadNode = (try? c.decode(String.self, forKey: .defaultDownloadNode)) ?? ""
+        if defaultDownloadNode.isEmpty { defaultDownloadNode = defaultTaiwanNode }
+        defaultTaiwanNode = defaultDownloadNode
+        // Older backups have no edition bit. An explicit false remains authoritative.
+        let hasLocalProfile = !subscriptionUrl.isEmpty || !googleLandingSubUrl.isEmpty ||
+            !customSingleNodes.isEmpty || !defaultAiNode.isEmpty || !defaultDownloadNode.isEmpty
+        privateProfileEnabled = (try? c.decode(Bool.self, forKey: .privateProfileEnabled))
+            ?? (d.privateProfileEnabled || hasLocalProfile)
         if aiGroupName.isEmpty { aiGroupName = "CareyAI" }
         if primaryGroupName.isEmpty { primaryGroupName = "CareyProxy" }
         if subscriptionName.isEmpty || subscriptionName == "未导入订阅" { subscriptionName = "AI + 下载双代理通道" }
@@ -183,6 +213,32 @@ public struct AppSettings: Codable, Equatable {
         if mode.isEmpty { mode = "rule" }
         if testTargetMode.isEmpty { testTargetMode = "cloudflare" }
         if nodePriorityOrder.isEmpty { nodePriorityOrder = "JP,SG,US,TW,GB,DE,KR" }
+    }
+}
+
+/// Switch the real AI selector only after the candidate passes an isolated IP check.
+public enum AiNodeSwitch {
+    public enum Result: Equatable {
+        case selected
+        case blocked(String)
+        case failed
+    }
+
+    public static func apply(_ settings: AppSettings, target: String, tripped: Bool,
+                             select: (String, String) -> Bool, flush: () -> Void,
+                             probe: () -> String) -> Result {
+        let group = settings.aiGroupName
+        if tripped || settings.aiIpGuardEnabled {
+            guard select(group, "REJECT") else { return .failed }
+            flush()
+            if tripped { return .blocked("") }
+            guard settings.mode.lowercased() == "rule", !settings.lockedAiExitIp.isEmpty,
+                  select("CareyGuardProbe", target) else { return .blocked("") }
+            let ip = probe()
+            guard select("CareyGuardProbe", settings.primaryGroupName),
+                  !ip.isEmpty, ip != "--", ip == settings.lockedAiExitIp else { return .blocked(ip) }
+        }
+        return select(group, target) ? .selected : .failed
     }
 }
 
@@ -247,6 +303,13 @@ public struct ProxyNodeInfo: Codable, Identifiable, Equatable {
     public var type: String
     public var delay: Int
     public var isGroup: Bool
+
+    public var isRealNode: Bool {
+        !isGroup && !name.isEmpty && !NodeScorer.isInfoNode(name) &&
+        !["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL"].contains(name.uppercased()) &&
+        !["direct", "reject", "rejectdrop", "pass", "compatible", "selector", "urltest", "fallback",
+          "loadbalance", "relay"].contains(type.lowercased())
+    }
 
     public init(name: String, type: String = "", delay: Int = -1, isGroup: Bool = false) {
         self.name = name
@@ -633,9 +696,16 @@ public enum SettingsStore {
 
     public static func load() -> AppSettings {
         lock.lock(); defer { lock.unlock() }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .custom { path in
+            let key = path.last!
+            let name = key.stringValue
+            let pascal = name.prefix(1).uppercased() + name.dropFirst()
+            return AppSettings.CodingKeys(rawValue: pascal) ?? key
+        }
         let path = AppPaths.settingsPath
         if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-           let decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
+           let decoded = try? decoder.decode(AppSettings.self, from: data) {
             return decoded
         }
         var def = AppSettings()
@@ -644,13 +714,15 @@ public enum SettingsStore {
         return def
     }
 
-    public static func save(_ settings: AppSettings) {
+    @discardableResult
+    public static func save(_ settings: AppSettings) -> Bool {
         lock.lock(); defer { lock.unlock() }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(settings) {
-            try? data.write(to: URL(fileURLWithPath: AppPaths.settingsPath), options: .atomic)
-        }
+        do {
+            try encoder.encode(settings).write(to: URL(fileURLWithPath: AppPaths.settingsPath), options: .atomic)
+            return true
+        } catch { return false }
     }
 }
 

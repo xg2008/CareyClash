@@ -16,7 +16,7 @@ struct SettingsView: View {
                     .padding(.bottom, 6)
 
                 // Group 1: General, Appearance & System
-                GroupSectionHeader(title: "通用、外观与系统（v\(AppSettings.appVersion) \(AppSettings.editionTag)）", theme: theme)
+                GroupSectionHeader(title: "通用、外观与系统（\(vm.settings.versionLabel)）", theme: theme)
                 VStack(spacing: 0) {
                     actionRow(icon: "🌍", color: CCTheme.iosBlue, title: "语言 / Language", rightText: "\(I18n.getDisplayName(vm.settings.language)) ›", rightColor: theme.textSub, divider: true) {
                         vm.activeSheet = .language
@@ -80,7 +80,7 @@ struct SettingsView: View {
                         }
                     ))
 
-                    actionRow(icon: "⬆", color: Color(red: 59/255, green: 130/255, blue: 246/255), title: "立即检查更新（当前 v\(AppSettings.appVersion)）", rightText: "检查 ›", rightColor: CCTheme.iosBlue, divider: true) {
+                    actionRow(icon: "⬆", color: Color(red: 59/255, green: 130/255, blue: 246/255), title: "立即检查更新（当前 \(vm.settings.versionLabel)）", rightText: "检查 ›", rightColor: CCTheme.iosBlue, divider: true) {
                         vm.checkForUpdatesAsync(interactive: true)
                     }
 

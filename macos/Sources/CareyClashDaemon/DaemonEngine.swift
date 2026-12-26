@@ -27,7 +27,7 @@ final class DaemonEngine {
     private var activeAiNode = ""
     private var activeWifiSsid = ""
     private var wifiBypassActive = false
-    private var lastCheckedRolloverYm = ""
+    private let aiSelectionLock = NSLock()
     private var recommendedNodes: [RecommendedNode] = []
     private var connLastBytes: [String: Int64] = [:]
 
@@ -400,14 +400,16 @@ final class DaemonEngine {
             if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
             guard !self.stopping, self.shouldRunCore else { return }
 
-            let settings = SettingsStore.load()
+            var settings = SettingsStore.load()
             self.log("Auto-Heal started: \(reason)")
 
             if !self.isCoreProcessAlive() {
                 try? self.startCoreInternal(settings)
-                usleep(1_000_000)
+                _ = self.waitForControllerReady(settings, maxWaitMs: 8000)
             }
 
+            if !settings.defaultDownloadNode.isEmpty { self.ensureDefaultTaiwanNodeSelected(&settings) }
+            if !settings.defaultAiNode.isEmpty || settings.aiIpGuardEnabled { self.ensureDefaultAiNodeSelected(&settings) }
             self.flushMihomoConnections(settings)
             usleep(600_000)
 
@@ -464,7 +466,11 @@ final class DaemonEngine {
         if NodeScorer.isInfoNode(settings.lastSelectedNode) { settings.lastSelectedNode = "" }
 
         var target = ""
-        if !settings.lastSelectedNode.isEmpty && candidates.contains(settings.lastSelectedNode) {
+        let explicit = candidates.contains(settings.defaultDownloadNode)
+        if explicit {
+            target = settings.defaultDownloadNode
+            settings.defaultTaiwanNode = target
+        } else if !settings.lastSelectedNode.isEmpty && candidates.contains(settings.lastSelectedNode) {
             target = settings.lastSelectedNode
         } else if settings.lockTaiwanDefault && !settings.defaultTaiwanNode.isEmpty && candidates.contains(settings.defaultTaiwanNode) {
             target = settings.defaultTaiwanNode
@@ -474,10 +480,11 @@ final class DaemonEngine {
             target = candidates[0]
         }
 
-        selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: target)
+        guard SettingsStore.load().defaultDownloadNode == settings.defaultDownloadNode,
+              selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: target) else { return }
         var quickDelay = testSingleDelay(settings, nodeName: target)
 
-        if quickDelay <= 0 && settings.lockTaiwanDefault && taiwanNodes.count > 1 {
+        if !explicit && quickDelay <= 0 && settings.lockTaiwanDefault && taiwanNodes.count > 1 {
             let others = taiwanNodes.filter { $0 != target }
             let settingsSnapshot = settings
             var twDelays: [String: Int] = [target: 0]
@@ -498,21 +505,26 @@ final class DaemonEngine {
                 bestDelay = v
                 bestTw = k
             }
-            if bestTw != target {
+            if bestTw != target && SettingsStore.load().defaultDownloadNode == settings.defaultDownloadNode {
                 target = bestTw
                 quickDelay = bestDelay
                 selectProxyInMihomo(settings, groupName: settings.primaryGroupName, nodeName: target)
             }
         }
 
-        if NodeScorer.isTaiwanNode(target) {
-            settings.defaultTaiwanNode = target
+        if explicit || NodeScorer.isTaiwanNode(target) {
             stateLock.lock()
             defaultTaiwanDelay = quickDelay > 0 ? quickDelay : -1
             stateLock.unlock()
         }
         settings.lastSelectedNode = target
-        SettingsStore.save(settings)
+        // The delay test may finish after the user picked another default.
+        var latest = SettingsStore.load()
+        if latest.defaultDownloadNode == settings.defaultDownloadNode {
+            latest.lastSelectedNode = target
+            latest.primaryGroupName = settings.primaryGroupName
+            SettingsStore.save(latest)
+        }
         if quickDelay > 0 {
             NodeHistoryStore.recordSingle(nodeName: target, delayMs: quickDelay, success: true, source: "fast_boot_tw")
         }
@@ -541,11 +553,10 @@ final class DaemonEngine {
         guard !aiNodes.isEmpty else { return }
 
         let usExhausted = ConfigBuilder.isUsQuotaExhaustedThisMonth(settings)
-        lastCheckedRolloverYm = DateFormatting.currentYearMonth()
         let singleSubReuse = ConfigBuilder.isSingleSubscriptionReuseMode(settings)
 
-        var target = ""
-        if singleSubReuse && !settings.aiSelectedNode.isEmpty && aiNodes.contains(settings.aiSelectedNode) {
+        var target = aiNodes.contains(settings.defaultAiNode) ? settings.defaultAiNode : ""
+        if target.isEmpty && singleSubReuse && !settings.aiSelectedNode.isEmpty && aiNodes.contains(settings.aiSelectedNode) {
             target = settings.aiSelectedNode
         }
         if target.isEmpty {
@@ -560,13 +571,52 @@ final class DaemonEngine {
         }
         if target.isEmpty { target = aiNodes[0] }
 
-        selectProxyInMihomo(settings, groupName: aiGroup, nodeName: target)
-        stateLock.lock()
-        activeAiNode = target
-        stateLock.unlock()
+        var latest = SettingsStore.load()
+        guard latest.defaultAiNode == settings.defaultAiNode else { return }
+        latest.aiSelectedNode = target
         settings.aiSelectedNode = target
-        SettingsStore.save(settings)
-        log("CareyAI node active: \(target)")
+        SettingsStore.save(latest)
+        _ = applyAiNode(latest, target: target)
+    }
+
+    func apiSelectAi() -> Bool {
+        let settings = SettingsStore.load()
+        guard fetchGroupNodes(settings, targetGroup: settings.aiGroupName).contains(settings.aiSelectedNode) else { return false }
+        return applyAiNode(settings, target: settings.aiSelectedNode)
+    }
+
+    private func applyAiNode(_ settings: AppSettings, target: String) -> Bool {
+        aiSelectionLock.lock(); defer { aiSelectionLock.unlock() }
+        stateLock.lock()
+        let tripped = aiIpDriftDetected
+        stateLock.unlock()
+        let result = AiNodeSwitch.apply(settings, target: target, tripped: tripped,
+            select: { selectProxyInMihomo(settings, groupName: $0, nodeName: $1) },
+            flush: { flushMihomoConnections(settings) },
+            probe: {
+                guard let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: "/configs",
+                                              body: nil, secret: settings.controllerSecret, timeoutSec: 2),
+                      let config = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+                      (config["mode"] as? String)?.lowercased() == "rule" else { return "" }
+                return traceIp(settings, host: "speed.cloudflare.com").ip
+            })
+        stateLock.lock(); defer { stateLock.unlock() }
+        switch result {
+        case .selected:
+            activeAiNode = target
+            if settings.aiIpGuardEnabled { aiExitIp = settings.lockedAiExitIp }
+            return true
+        case .blocked(let ip):
+            activeAiNode = "REJECT"
+            if !tripped {
+                aiIpDriftDetected = true
+                aiExitIp = ip.isEmpty ? "--" : ip
+                aiIpDriftMessage = "AI 出口 IP 未通过校验（锁定 \(settings.lockedAiExitIp)，检测 \(aiExitIp)），已熔断。"
+            }
+            return false
+        case .failed:
+            return false
+        }
     }
 
     private func buildTop5Recommendations(_ settings: AppSettings) -> [RecommendedNode] {
@@ -873,8 +923,8 @@ final class DaemonEngine {
         let sem = DispatchSemaphore(value: 0)
         var result: String?
         session.dataTask(with: req) { data, resp, err in
-            if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), let d = data {
-                result = String(data: d, encoding: .utf8)
+            if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                result = String(data: data ?? Data(), encoding: .utf8)
             }
             sem.signal()
         }.resume()
@@ -906,12 +956,14 @@ final class DaemonEngine {
         _ = loopbackHttp(method: "PATCH", port: settings.controllerPort, path: "/configs", body: body, secret: settings.controllerSecret, timeoutSec: 2.5)
     }
 
-    private func selectProxyInMihomo(_ settings: AppSettings, groupName: String, nodeName: String) {
-        let enc = groupName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? groupName
+    @discardableResult
+    private func selectProxyInMihomo(_ settings: AppSettings, groupName: String, nodeName: String) -> Bool {
+        let enc = groupName.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? groupName
         if let data = try? JSONSerialization.data(withJSONObject: ["name": nodeName]),
            let body = String(data: data, encoding: .utf8) {
-            _ = loopbackHttp(method: "PUT", port: settings.controllerPort, path: "/proxies/\(enc)", body: body, secret: settings.controllerSecret, timeoutSec: 3.0)
+            return loopbackHttp(method: "PUT", port: settings.controllerPort, path: "/proxies/\(enc)", body: body, secret: settings.controllerSecret, timeoutSec: 3.0) != nil
         }
+        return false
     }
 
     private func fetchGroupNodes(_ settings: AppSettings, targetGroup: String) -> [String] {
@@ -924,10 +976,8 @@ final class DaemonEngine {
 
         var list: [String] = []
         for nm in all {
-            if nm.isEmpty || nm == "DIRECT" || nm == "REJECT" || NodeScorer.isInfoNode(nm) { continue }
-            if let nd = proxies[nm] as? [String: Any], let t = nd["type"] as? String {
-                if t == "Selector" || t == "URLTest" || t == "Fallback" { continue }
-            }
+            guard let nd = proxies[nm] as? [String: Any], nd["all"] == nil,
+                  let type = nd["type"] as? String, ProxyNodeInfo(name: nm, type: type).isRealNode else { continue }
             list.append(nm)
         }
         return list
@@ -973,13 +1023,8 @@ final class DaemonEngine {
         return ok
     }
 
-    private func probeAiChannelAndIpGuard(_ settings: AppSettings) {
-        stateLock.lock()
-        let alreadyTripped = aiIpDriftDetected
-        stateLock.unlock()
-        if alreadyTripped { return }
-
-        guard let url = URL(string: "https://claude.ai/cdn-cgi/trace") else { return }
+    private func traceIp(_ settings: AppSettings, host: String) -> (ok: Bool, ip: String) {
+        guard let url = URL(string: "https://\(host)/cdn-cgi/trace") else { return (false, "") }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 6.0
         cfg.connectionProxyDictionary = [
@@ -1007,6 +1052,16 @@ final class DaemonEngine {
         _ = sem.wait(timeout: .now() + 6.5)
         session.invalidateAndCancel()
 
+        return (ok, detectedIp)
+    }
+
+    private func probeAiChannelAndIpGuard(_ settings: AppSettings) {
+        aiSelectionLock.lock(); defer { aiSelectionLock.unlock() }
+        stateLock.lock()
+        let alreadyTripped = aiIpDriftDetected
+        stateLock.unlock()
+        if alreadyTripped { return }
+        let (ok, detectedIp) = traceIp(settings, host: "claude.ai")
         stateLock.lock()
         aiHealthy = ok
         if !detectedIp.isEmpty { aiExitIp = detectedIp }

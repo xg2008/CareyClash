@@ -5,6 +5,9 @@ import CareyClashShared
 final class CoreClient {
     private var localCoreProc: Process?
     private let localLock = NSLock()
+    private let selectionLock = NSLock()
+    private var localGuardMessage = ""
+    private var localGuardIp = "--"
 
     // MARK: - macOS System Proxy Control (networksetup)
 
@@ -79,7 +82,12 @@ final class CoreClient {
         local.mode = settings.mode
         local.primaryGroup = settings.primaryGroupName
         local.aiGroup = settings.aiGroupName
-        local.activeAiNode = settings.aiSelectedNode
+        selectionLock.lock()
+        local.aiIpDriftDetected = !localGuardMessage.isEmpty
+        local.aiIpDriftMessage = localGuardMessage
+        local.aiExitIp = localGuardIp
+        selectionLock.unlock()
+        local.activeAiNode = local.aiIpDriftDetected ? "REJECT" : settings.aiSelectedNode
         local.healthState = local.coreRunning ? "ok" : "stopped"
         local.lastHealReason = local.coreRunning ? "本地直连模式" : "待命"
         return local
@@ -99,7 +107,11 @@ final class CoreClient {
             _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/start", body: "{}", secret: nil, timeoutSec: 15.0)
             return
         }
+        if !settings.defaultAiNode.isEmpty || !settings.defaultDownloadNode.isEmpty || settings.aiIpGuardEnabled {
+            ConfigBuilder.rebuildFromSaved(&settings)
+        }
         try startLocalCore(settings)
+        restoreLocalDefaults(settings)
     }
 
     func stopCore(_ settings: AppSettings) {
@@ -122,6 +134,7 @@ final class CoreClient {
         stopLocalCore()
         usleep(250_000)
         try startLocalCore(settings)
+        restoreLocalDefaults(settings)
     }
 
     /// Zero-downtime hot reload (0ms TUN leak window) for rule/module/subscription updates
@@ -137,6 +150,7 @@ final class CoreClient {
             if let data = try? JSONSerialization.data(withJSONObject: bodyObj),
                let body = String(data: data, encoding: .utf8),
                httpRequestData(method: "PUT", urlStr: "http://127.0.0.1:\(settings.controllerPort)/configs?force=true", body: body, secret: settings.controllerSecret, timeoutSec: 4.0) != nil {
+                restoreLocalDefaults(settings)
                 return
             }
         }
@@ -147,13 +161,18 @@ final class CoreClient {
         let q = updateLockedIp ? "?update=1" : ""
         let st = getDaemonStatus(settings)
         if st.serviceReachable {
-            _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/ai_guard_reset\(q)", body: "{}", secret: nil, timeoutSec: 4.0)
+            _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/ai_guard_reset\(q)", body: "{}", secret: nil, timeoutSec: 25.0)
             return
         }
-        if !settings.aiSelectedNode.isEmpty {
-            var s = settings
-            selectGroupNode(&s, groupName: s.aiGroupName, nodeName: s.aiSelectedNode, isAiGroup: true)
+        var s = settings
+        selectionLock.lock()
+        if updateLockedIp && localGuardIp != "--" {
+            s.lockedAiExitIp = localGuardIp
+            SettingsStore.save(s)
         }
+        localGuardMessage = ""
+        selectionLock.unlock()
+        restoreLocalDefaults(s)
     }
 
     func triggerHeal(_ settings: AppSettings) {
@@ -162,6 +181,7 @@ final class CoreClient {
             _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/heal", body: "{}", secret: nil, timeoutSec: 4.0)
             return
         }
+        restoreLocalDefaults(settings)
         _ = httpRequestData(method: "DELETE", urlStr: "http://127.0.0.1:\(settings.controllerPort)/connections", body: nil, secret: settings.controllerSecret, timeoutSec: 2.5)
     }
 
@@ -197,7 +217,7 @@ final class CoreClient {
         var groupObj = proxies[resolvedGroup] as? [String: Any]
         if groupObj == nil && fallbackToAnySelector {
             for (k, v) in proxies {
-                if k.caseInsensitiveCompare(settings.aiGroupName) == .orderedSame { continue }
+                if k == "CareyGuardProbe" || k.caseInsensitiveCompare(settings.aiGroupName) == .orderedSame { continue }
                 if let d = v as? [String: Any], (d["type"] as? String)?.caseInsensitiveCompare("Selector") == .orderedSame, k != "GLOBAL" {
                     resolvedGroup = k
                     groupObj = d
@@ -215,16 +235,13 @@ final class CoreClient {
 
         for name in allList {
             if name.isEmpty || NodeScorer.isInfoNode(name) { continue }
-            var info = ProxyNodeInfo(name: name)
-            if let nd = proxies[name] as? [String: Any] {
-                if let t = nd["type"] as? String {
-                    info.type = t
-                    info.isGroup = (t == "Selector" || t == "URLTest" || t == "Fallback")
-                }
-                if let hist = nd["history"] as? [[String: Any]], let last = hist.last,
-                   let dval = (last["delay"] as? NSNumber)?.intValue {
-                    info.delay = dval
-                }
+            guard let nd = proxies[name] as? [String: Any], nd["all"] == nil,
+                  let type = nd["type"] as? String else { continue }
+            var info = ProxyNodeInfo(name: name, type: type)
+            guard info.isRealNode else { continue }
+            if let hist = nd["history"] as? [[String: Any]], let last = hist.last,
+               let delay = last["delay"] as? NSNumber {
+                info.delay = delay.intValue
             }
             result.append(info)
         }
@@ -240,79 +257,47 @@ final class CoreClient {
 
         let lines = content.components(separatedBy: .newlines)
         var allNames: [String] = []
-        var aiNameSet = Set<String>()
-        let aiGroupName = settings.aiGroupName.isEmpty ? "CareyAI" : settings.aiGroupName
-
-        var inProxies = false
-        var inGroups = false
-        var inAiGroup = false
-        var inAiProxiesList = false
-
+        var memberships: [String: Set<String>] = [:]
+        var section = ""
+        var group = ""
+        var inMembers = false
         for raw in lines {
             let trim = raw.trimmingCharacters(in: .whitespaces)
             if trim.isEmpty || trim.hasPrefix("#") { continue }
             if let first = raw.first, !first.isWhitespace {
-                inProxies = trim.hasPrefix("proxies:")
-                inGroups = trim.hasPrefix("proxy-groups:")
-                inAiGroup = false
-                inAiProxiesList = false
+                section = trim
+                group = ""
+                inMembers = false
                 continue
             }
-            if inProxies {
-                let nm = extractYamlNameField(trim)
-                if !nm.isEmpty && !NodeScorer.isInfoNode(nm) && !allNames.contains(nm) {
-                    allNames.append(nm)
+            if section == "proxies:" && trim.hasPrefix("- ") {
+                let name = extractYamlNameField(trim)
+                if ProxyNodeInfo(name: name).isRealNode && !allNames.contains(name) { allNames.append(name) }
+            } else if section == "proxy-groups:" {
+                if trim.hasPrefix("- name:") || trim.hasPrefix("- {") {
+                    group = extractYamlNameField(trim)
+                    inMembers = false
                 }
-            } else if inGroups {
-                if trim.hasPrefix("- ") {
-                    let grpNm = extractYamlNameField(trim)
-                    if !grpNm.isEmpty {
-                        inAiGroup = grpNm.caseInsensitiveCompare(aiGroupName) == .orderedSame
-                        inAiProxiesList = false
-                    } else if inAiGroup && inAiProxiesList {
-                        let item = String(trim.dropFirst(2)).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                        if !item.isEmpty && item != "DIRECT" && item != "REJECT" && item.caseInsensitiveCompare(settings.primaryGroupName) != .orderedSame {
-                            aiNameSet.insert(item)
+                guard group == settings.aiGroupName || group == settings.primaryGroupName else { continue }
+                if let range = trim.range(of: #"proxies\s*:"#, options: .regularExpression) {
+                    let members = trim[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                    inMembers = members.isEmpty
+                    if members.hasPrefix("["), let end = members.lastIndex(of: "]") {
+                        let items = ConfigBuilder.splitFlowYamlItems(String(members[..<end].dropFirst()))
+                        for item in items {
+                            memberships[group, default: []].insert(ConfigBuilder.unquoteYaml(item.trimmingCharacters(in: .whitespaces)))
                         }
                     }
-                } else if inAiGroup {
-                    if trim.hasPrefix("proxies:") {
-                        inAiProxiesList = true
-                        if let lb = trim.firstIndex(of: "["), let rb = trim.lastIndex(of: "]"), rb > lb {
-                            let inside = String(trim[trim.index(after: lb)..<rb])
-                            for part in inside.split(separator: ",") {
-                                let item = part.trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
-                                if !item.isEmpty && item != "DIRECT" && item != "REJECT" && item.caseInsensitiveCompare(settings.primaryGroupName) != .orderedSame {
-                                    aiNameSet.insert(item)
-                                }
-                            }
-                            inAiProxiesList = false
-                        }
-                    } else if trim.hasPrefix("name:") {
-                        let grpNm = extractYamlNameField(trim)
-                        inAiGroup = grpNm.caseInsensitiveCompare(aiGroupName) == .orderedSame
-                        inAiProxiesList = false
-                    } else if !trim.hasPrefix("-") {
-                        inAiProxiesList = false
-                    }
+                } else if inMembers && trim.hasPrefix("- ") {
+                    memberships[group, default: []].insert(ConfigBuilder.unquoteYaml(String(trim.dropFirst(2))))
                 }
             }
         }
-
-        let singleReuse = ConfigBuilder.isSingleSubscriptionReuseMode(settings)
-        if singleReuse {
-            for nm in allNames {
-                airport.append(ProxyNodeInfo(name: nm))
-                if aiNameSet.isEmpty || aiNameSet.contains(nm) { ai.append(ProxyNodeInfo(name: nm)) }
+        for name in allNames {
+            if memberships[settings.aiGroupName]?.contains(name) == true { ai.append(ProxyNodeInfo(name: name)) }
+            if memberships[settings.primaryGroupName]?.contains(name) ?? (settings.primaryGroupName == "GLOBAL") {
+                airport.append(ProxyNodeInfo(name: name))
             }
-        } else {
-            for nm in allNames {
-                if aiNameSet.contains(nm) { ai.append(ProxyNodeInfo(name: nm)) }
-                else { airport.append(ProxyNodeInfo(name: nm)) }
-            }
-        }
-        if ai.isEmpty && !aiNameSet.isEmpty {
-            for nm in aiNameSet { ai.append(ProxyNodeInfo(name: nm)) }
         }
         return (airport, ai)
     }
@@ -329,16 +314,70 @@ final class CoreClient {
         return ""
     }
 
-    func selectGroupNode(_ settings: inout AppSettings, groupName: String, nodeName: String, isAiGroup: Bool) {
-        let enc = groupName.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? groupName
-        if let data = try? JSONSerialization.data(withJSONObject: ["name": nodeName]),
-           let body = String(data: data, encoding: .utf8) {
-            _ = httpRequestData(method: "PUT", urlStr: "http://127.0.0.1:\(settings.controllerPort)/proxies/\(enc)", body: body, secret: settings.controllerSecret, timeoutSec: 3.0)
+    private func putNode(_ settings: AppSettings, group: String, name: String) -> Bool {
+        guard let enc = group.addingPercentEncoding(withAllowedCharacters: .alphanumerics),
+              let data = try? JSONSerialization.data(withJSONObject: ["name": name]),
+              let body = String(data: data, encoding: .utf8) else { return false }
+        return httpRequestData(method: "PUT", urlStr: "http://127.0.0.1:\(settings.controllerPort)/proxies/\(enc)",
+                               body: body, secret: settings.controllerSecret, timeoutSec: 3) != nil
+    }
+
+    func applyNode(_ settings: AppSettings, group: String, name: String, ai: Bool, status: DaemonStatus) -> String? {
+        let failure = "内核未确认切换，请检查节点和服务状态"
+        if ai && status.serviceReachable && (settings.aiIpGuardEnabled || status.aiIpDriftDetected) {
+            let url = "http://127.0.0.1:\(settings.servicePort)/select_ai"
+            guard httpRequestData(method: "POST", urlStr: url, body: "{}", secret: nil, timeoutSec: 25) != nil else {
+                let current = getDaemonStatus(settings)
+                return current.aiIpDriftDetected ? current.aiIpDriftMessage : failure
+            }
+        } else if ai && !status.serviceReachable {
+            selectionLock.lock(); defer { selectionLock.unlock() }
+            switch AiNodeSwitch.apply(settings, target: name, tripped: !localGuardMessage.isEmpty,
+                select: { putNode(settings, group: $0, name: $1) },
+                flush: {
+                    _ = httpRequestData(method: "DELETE", urlStr: "http://127.0.0.1:\(settings.controllerPort)/connections",
+                                        body: nil, secret: settings.controllerSecret, timeoutSec: 2.5)
+                }, probe: {
+                    guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.controllerPort)/configs",
+                                                     body: nil, secret: settings.controllerSecret, timeoutSec: 2),
+                          let config = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          (config["mode"] as? String)?.lowercased() == "rule" else { return "" }
+                    return fetchTraceField(settings: settings, host: "speed.cloudflare.com", path: "/cdn-cgi/trace").ip
+                }) {
+            case .failed: return failure
+            case .blocked(let ip):
+                if localGuardMessage.isEmpty {
+                    localGuardIp = ip.isEmpty ? "--" : ip
+                    localGuardMessage = "AI 出口 IP 未通过校验（检测 \(localGuardIp)），已熔断。"
+                }
+                return localGuardMessage
+            case .selected: break
+            }
+        } else if !putNode(settings, group: group, name: name) {
+            return failure
         }
-        if isAiGroup { settings.aiSelectedNode = nodeName }
-        else { settings.lastSelectedNode = nodeName }
-        SettingsStore.save(settings)
-        if !isAiGroup { dismissUnstableAlert(settings) }
+        let actual = fetchGroupNodes(settings, targetGroup: group, fallbackToAnySelector: false)
+        guard actual.currentSelected == name else { return failure }
+        if !ai && status.serviceReachable { dismissUnstableAlert(settings) }
+        return nil
+    }
+
+    private func restoreLocalDefaults(_ settings: AppSettings) {
+        guard !settings.defaultDownloadNode.isEmpty || !settings.defaultAiNode.isEmpty || settings.aiIpGuardEnabled else { return }
+        for _ in 0..<40 {
+            if probeMihomoDirect(settings) { break }
+            usleep(150_000)
+        }
+        let dl = fetchNodes(settings)
+        if dl.nodes.contains(where: { $0.name == settings.defaultDownloadNode }) {
+            _ = putNode(settings, group: dl.activeGroup, name: settings.defaultDownloadNode)
+        }
+        let names = fetchAiGroupNodes(settings).nodes.map(\.name)
+        let target = names.contains(settings.defaultAiNode) ? settings.defaultAiNode :
+            (settings.aiIpGuardEnabled ? (names.contains(settings.aiSelectedNode) ? settings.aiSelectedNode : names.first) : nil)
+        if let target {
+            _ = applyNode(settings, group: settings.aiGroupName, name: target, ai: true, status: DaemonStatus())
+        }
     }
 
     func testNodeDelay(_ settings: AppSettings, nodeName: String) -> Int {
@@ -1023,7 +1062,7 @@ final class CoreClient {
         var out: Data?
         session.dataTask(with: req) { data, resp, err in
             if err == nil, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
-                out = data
+                out = data ?? Data()
             }
             sem.signal()
         }.resume()

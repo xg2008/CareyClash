@@ -119,7 +119,14 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
 EOF
 
 echo "[5/5] Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null 2>&1 || true
+# Remove Swift debug records containing absolute build paths before signing.
+for executable in "$MACOS_DIR/CareyClash" "$MACOS_DIR/CareyClashDaemon"; do
+    codesign --remove-signature "$executable"
+    strip -S "$executable"
+    codesign --force --sign - "$executable"
+done
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "[OK] Built macOS app bundle: ${APP_BUNDLE}"
 du -sh "$APP_BUNDLE"

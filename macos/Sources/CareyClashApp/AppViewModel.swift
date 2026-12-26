@@ -253,9 +253,9 @@ final class AppViewModel: ObservableObject {
 
             var fetchedNodes: [ProxyNodeInfo] = []
             var fetchedAiNodes: [ProxyNodeInfo] = []
-            var grp = self.activeGroup
-            var cur = self.currentNode
-            var curAi = self.currentAiNode
+            var grp = s.primaryGroupName
+            var cur = s.lastSelectedNode
+            var curAi = s.aiSelectedNode
 
             if st.coreRunning {
                 let nRes = self.client.fetchNodes(s)
@@ -267,7 +267,7 @@ final class AppViewModel: ObservableObject {
                 curAi = aiRes.currentAiSelected
             }
 
-            if fetchedNodes.isEmpty || fetchedAiNodes.isEmpty {
+            if !st.coreRunning {
                 let off = self.client.readOfflineNodesFromYaml(s)
                 if fetchedNodes.isEmpty && !off.airport.isEmpty {
                     fetchedNodes = off.airport
@@ -290,15 +290,11 @@ final class AppViewModel: ObservableObject {
                 self.currentWifiSsid = wifiSsid
                 self.totalProxyTrafficStr = trafficStr
                 self.currentDelay = curDelay
-                if !fetchedAiNodes.isEmpty {
-                    self.aiNodes = fetchedAiNodes
-                    self.currentAiNode = curAi
-                }
-                if !fetchedNodes.isEmpty {
-                    self.activeGroup = grp
-                    self.currentNode = cur
-                    self.nodes = fetchedNodes
-                }
+                self.aiNodes = fetchedAiNodes
+                self.currentAiNode = curAi
+                self.activeGroup = grp
+                self.currentNode = cur
+                self.nodes = fetchedNodes
 
                 let busy = self.isBusy || st.healthState == "healing"
                 let conflict = pipe.competingProxyDetected
@@ -417,76 +413,84 @@ final class AppViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Node Selection, Delay Test & Private US Quota Button
+    // MARK: - Node selection
 
-    func selectNode(_ nodeName: String) {
-        bgQueue.async { [weak self] in
-            guard let self = self else { return }
-            var s = self.settings
-            if self.status.coreRunning {
-                self.client.selectGroupNode(&s, groupName: self.activeGroup, nodeName: nodeName, isAiGroup: false)
-            } else {
-                s.lastSelectedNode = nodeName
-                SettingsStore.save(s)
-            }
-            DispatchQueue.main.async {
-                self.settings = s
-                self.currentNode = nodeName
-                self.lastIpFetchKey = ""
-            }
-            self.refreshStateAsync()
+    @Published private(set) var switchingNode = false
+
+    func defaultCandidates(ai: Bool) -> [ProxyNodeInfo] {
+        var seen = Set<String>()
+        return (ai ? aiNodes : nodes).filter {
+            $0.isRealNode && $0.name != activeGroup && $0.name != settings.aiGroupName &&
+            $0.name != "CareyRelay" && seen.insert($0.name).inserted
         }
     }
 
-    func selectAiNode(_ nodeName: String) {
-        bgQueue.async { [weak self] in
-            guard let self = self else { return }
-            var s = self.settings
-            if self.status.coreRunning {
-                self.client.selectGroupNode(&s, groupName: s.aiGroupName, nodeName: nodeName, isAiGroup: true)
-            } else {
-                s.aiSelectedNode = nodeName
-                SettingsStore.save(s)
-            }
-            DispatchQueue.main.async {
-                self.settings = s
-                self.currentAiNode = nodeName
-                self.lastIpFetchKey = ""
-            }
-            self.refreshStateAsync()
-        }
+    private func confirmStep(title: String, message: String, action: String, critical: Bool) -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = critical ? .critical : .warning
+        alert.messageText = title
+        alert.informativeText = message
+        let cancel = alert.addButton(withTitle: "取消")
+        let proceed = alert.addButton(withTitle: action)
+        proceed.hasDestructiveAction = critical
+        proceed.keyEquivalent = ""
+        cancel.keyEquivalent = "\r"
+        alert.window.initialFirstResponder = cancel
+        alert.window.level = .modalPanel
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
-    /// Private Edition Feature: Toggle US 200G monthly quota exhausted (switches to SG for current month, auto-returns US on 1st of next month)
-    func toggleUsQuotaExhaustedMonth() {
-        let curExhausted = ConfigBuilder.isUsQuotaExhaustedThisMonth(settings)
-        settings.usQuotaExhaustedMonth = curExhausted ? "" : DateFormatting.currentYearMonth()
-        SettingsStore.save(settings)
+    func confirmDefaultNode(_ name: String, ai: Bool) {
+        let old = ai ? settings.defaultAiNode : settings.defaultDownloadNode
+        let channel = ai ? "AI代理通道" : "下载代理通道"
+        guard name != old, !switchingNode, defaultCandidates(ai: ai).contains(where: { $0.name == name }) else { return }
+        guard confirmStep(title: "确认切换默认节点（1/2）",
+                          message: "确认把默认【\(channel)】节点「\(old.isEmpty ? "未指定" : old)」切换成「\(name)」吗？",
+                          action: "继续（第1步确认）", critical: false) else { return }
+        guard confirmStep(title: "高风险二次确认（2/2）",
+                          message: "切换到「\(name)」，有可能对你的 Claude、Gemini 等高风险 AI 工具产生影响，甚至存在封号的风险，确认继续吗？",
+                          action: "确认切换", critical: true) else { return }
+        guard old == (ai ? settings.defaultAiNode : settings.defaultDownloadNode),
+              defaultCandidates(ai: ai).contains(where: { $0.name == name }) else {
+            showToast("节点列表已变化，请重新选择", isError: true)
+            return
+        }
+        selectNode(name, ai: ai, asDefault: true)
+    }
 
-        bgQueue.async { [weak self] in
-            guard let self = self else { return }
-            var s = self.settings
-            let target: String?
-            if !curExhausted {
-                target = self.aiNodes.first(where: { NodeScorer.isSingaporeNode($0.name) })?.name
-            } else {
-                target = self.aiNodes.first(where: { NodeScorer.isUsNode($0.name) })?.name
-            }
-            if let t = target, !t.isEmpty {
-                if self.status.coreRunning {
-                    self.client.selectGroupNode(&s, groupName: s.aiGroupName, nodeName: t, isAiGroup: true)
+    func selectNode(_ name: String) { selectNode(name, ai: false, asDefault: false) }
+    func selectAiNode(_ name: String) { selectNode(name, ai: true, asDefault: false) }
+
+    private func selectNode(_ name: String, ai: Bool, asDefault: Bool) {
+        guard !switchingNode else { return }
+        var next = settings
+        if asDefault { next.setDefaultNode(name, ai: ai) }
+        else if ai { next.aiSelectedNode = name }
+        else { next.lastSelectedNode = name }
+        guard SettingsStore.save(next) else {
+            showToast("配置保存失败，未切换节点", isError: true)
+            return
+        }
+        settings = next
+        switchingNode = true
+        if asDefault && !ai { pinnedTop5 = [] }
+        let snapshot = next
+        let group = ai ? snapshot.aiGroupName : activeGroup
+        let label = (asDefault ? "默认" : "") + (ai ? "AI 节点" : "下载节点")
+        bgQueue.async {
+            let st = self.client.getDaemonStatus(snapshot)
+            let error = st.coreRunning ? self.client.applyNode(snapshot, group: group, name: name, ai: ai, status: st) : nil
+            DispatchQueue.main.async {
+                self.switchingNode = false
+                self.lastIpFetchKey = ""
+                if let error {
+                    self.showToast("\(label)已保存，\(error)", isError: true)
                 } else {
-                    s.aiSelectedNode = t
-                    SettingsStore.save(s)
+                    if ai { self.currentAiNode = name } else { self.currentNode = name }
+                    self.showToast("\(label)已\(st.coreRunning ? "切换" : "保存")为「\(name)」")
                 }
-                DispatchQueue.main.async {
-                    self.settings = s
-                    self.currentAiNode = t
-                    self.lastIpFetchKey = ""
-                }
+                self.refreshStateAsync()
             }
-            self.showToast(curExhausted ? "已恢复美国节点主用" : "已标记本月美国 200G 超额，已切新加坡（次月 1 号开机自动回切美国）")
-            self.refreshStateAsync()
         }
     }
 
@@ -572,46 +576,6 @@ final class AppViewModel: ObservableObject {
         return best
     }
 
-    func setCurrentAsPreferredNode() {
-        guard !currentNode.isEmpty else { return }
-        settings.defaultTaiwanNode = currentNode
-        SettingsStore.save(settings)
-        showToast("已将「\(currentNode)」设为首选节点")
-    }
-
-    func selectBestTaiwanNode() {
-        guard status.coreRunning, !nodes.isEmpty else { return }
-        bgQueue.async { [weak self] in
-            guard let self = self else { return }
-            var s = self.settings
-            var twDelays: [String: Int] = [:]
-            for n in self.nodes where !n.isGroup && NodeScorer.isTaiwanNode(n.name) {
-                twDelays[n.name] = self.client.testNodeDelay(s, nodeName: n.name)
-            }
-            NodeHistoryStore.recordBatch(twDelays, source: "ui_tw")
-            let histDb = NodeHistoryStore.load()
-            var bestTw = ""
-            var bestScore = Int.max
-            for (k, v) in twDelays where v > 0 {
-                let stats = NodeHistoryStore.getTenDayStats(histDb, nodeName: k)
-                let sc = NodeScorer.computeTaiwanScore(currentDelay: v, stats: stats)
-                if sc < bestScore { bestScore = sc; bestTw = k }
-            }
-            if !bestTw.isEmpty {
-                s.defaultTaiwanNode = bestTw
-                self.client.selectGroupNode(&s, groupName: self.activeGroup, nodeName: bestTw, isAiGroup: false)
-                DispatchQueue.main.async {
-                    self.settings = s
-                    self.currentNode = bestTw
-                }
-                self.refreshStateAsync()
-                self.runClaudeAuditAsync()
-            } else {
-                self.showToast("未检测到可用台湾节点，请在节点列表手动选择。", isError: true)
-            }
-        }
-    }
-
     // MARK: - Claude Audit
 
     func runClaudeAuditAsync() {
@@ -636,7 +600,7 @@ final class AppViewModel: ObservableObject {
 
         lastHandledAlertId = st.alertId
         pinnedTop5 = st.recommendedNodes
-        let twNode = !st.defaultTaiwanNode.isEmpty ? st.defaultTaiwanNode : getEffectiveDefaultTaiwanNode()
+        let twNode = getEffectiveDefaultTaiwanNode()
         let twDelay = st.defaultTaiwanDelay > 0 ? st.defaultTaiwanDelay : (nodes.first(where: { $0.name == twNode })?.delay ?? -1)
         onShowUnstableAlert?(st, twNode, twDelay, pinnedTop5)
     }
@@ -780,7 +744,7 @@ final class AppViewModel: ObservableObject {
     func toggleAiIpGuardLock() {
         if settings.aiIpGuardEnabled && !settings.lockedAiExitIp.isEmpty {
             settings.aiIpGuardEnabled = false
-            SettingsStore.save(settings)
+            saveSettings(hotReloadIfRunning: true)
             showToast("已关闭 AI 出口 IP 漂移熔断锁")
             return
         }
@@ -791,7 +755,7 @@ final class AppViewModel: ObservableObject {
         }
         settings.lockedAiExitIp = ip
         settings.aiIpGuardEnabled = true
-        SettingsStore.save(settings)
+        saveSettings(hotReloadIfRunning: true)
         showToast("已锁定纯净 AI 出口 IP：\(ip)（若发生漂移将自动熔断保护 Claude）")
     }
 
@@ -799,10 +763,12 @@ final class AppViewModel: ObservableObject {
         bgQueue.async { [weak self] in
             guard let self = self else { return }
             self.client.resetAiIpGuard(self.settings, updateLockedIp: updateLockedIp)
+            let result = self.client.getDaemonStatus(self.settings)
             DispatchQueue.main.async {
                 self.settings = SettingsStore.load()
                 self.lastIpFetchKey = ""
-                self.showToast(updateLockedIp ? "已更新锁定出口 IP 并解除 AI 通道熔断" : "已切回原 AI 节点并解除熔断，正在复核 IP")
+                self.showToast(result.aiIpDriftDetected ? result.aiIpDriftMessage : "AI 出口 IP 已复核，熔断已解除",
+                               isError: result.aiIpDriftDetected)
             }
             self.refreshStateAsync()
         }
@@ -883,7 +849,8 @@ final class AppViewModel: ObservableObject {
     // MARK: - GitHub Auto Update Check
 
     func checkForUpdatesAsync(interactive: Bool) {
-        let repo = settings.gitHubRepo.isEmpty ? "xg2008/CareyClash" : settings.gitHubRepo
+        let repo = settings.gitHubRepo
+        let version = settings.versionLabel
         bgQueue.async { [weak self] in
             guard let self = self,
                   let url = URL(string: "https://api.github.com/repos/\(repo)/releases/latest") else { return }
@@ -903,7 +870,7 @@ final class AppViewModel: ObservableObject {
                     DispatchQueue.main.async {
                         let alert = NSAlert()
                         alert.messageText = "发现新版本 \(tag)"
-                        alert.informativeText = "当前版本 v\(AppSettings.appVersion)，是否前往 GitHub Releases 下载？"
+                        alert.informativeText = "当前版本 \(version)，是否前往 GitHub Releases 下载？"
                         alert.addButton(withTitle: "前往下载")
                         alert.addButton(withTitle: "稍后")
                         if alert.runModal() == .alertFirstButtonReturn, let u = URL(string: htmlUrl) {
@@ -911,7 +878,7 @@ final class AppViewModel: ObservableObject {
                         }
                     }
                 } else if interactive {
-                    self.showToast("当前已是最新版本（v\(AppSettings.appVersion) \(AppSettings.editionTag)）")
+                    self.showToast("当前已是最新版本（\(version)）")
                 }
             }.resume()
         }
@@ -928,7 +895,7 @@ final class AppViewModel: ObservableObject {
             for fname in ["settings.json", "node_history.json", "habit_stats.json", "traffic_stats.json"] {
                 let p = (AppPaths.dataDir as NSString).appendingPathComponent(fname)
                 if let txt = try? String(contentsOfFile: p, encoding: .utf8) {
-                    bundle[fname] = txt
+                    bundle[fname == "habit_stats.json" ? "habits.json" : fname] = txt
                 }
             }
             if let data = try? JSONSerialization.data(withJSONObject: bundle, options: [.prettyPrinted]) {
@@ -954,7 +921,8 @@ final class AppViewModel: ObservableObject {
                     return false
                 }
                 for (fname, content) in bundle {
-                    let safeName = (fname as NSString).lastPathComponent
+                    guard ["settings.json", "node_history.json", "habit_stats.json", "habits.json", "traffic_stats.json"].contains(fname) else { continue }
+                    let safeName = fname == "habits.json" ? "habit_stats.json" : fname
                     let target = (AppPaths.dataDir as NSString).appendingPathComponent(safeName)
                     try content.write(toFile: target, atomically: true, encoding: .utf8)
                 }

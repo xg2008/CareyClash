@@ -116,6 +116,12 @@ final class DaemonServer {
             case "reload":
                 try engine.apiReload()
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
+            case "select_ai":
+                guard parts.first == "POST", engine.apiSelectAi() else {
+                    sendJson(fd, status: 409, body: Data("{}".utf8))
+                    return
+                }
+                sendJson(fd, status: 200, body: Data("{}".utf8))
             case "ai_guard_reset":
                 let updateIp = rawPath.contains("update=1")
                 engine.apiAiGuardReset(updateLockedIp: updateIp)

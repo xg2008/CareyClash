@@ -165,6 +165,9 @@ namespace CareyClash.Service
         protected override void OnStart(string[] args)
         {
             _stopping = false;
+            System.Net.ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            ResumePending();MobileShare.Cleanup();
+            try{warp.Sync(SettingsStore.Load());}catch{Log("MASQUE unavailable");}
             try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.High; } catch { }
             Log("CareyClashService starting (boot-first dual-channel protection + sovereignty guard)...");
 
@@ -234,6 +237,8 @@ namespace CareyClash.Service
             CloseRemote();
             StopEmergencyHttpServer();
             StopHttpServer();
+            mobile.Dispose();warp.Dispose();
+            if(confirmTimer!=null)confirmTimer.Dispose();
             if(!Preserve())StopCoreInternal();
         }
 
@@ -340,6 +345,7 @@ namespace CareyClash.Service
             if (!Monitor.TryEnter(_downloadLock)) return;
             try
             {
+                if(s.WarpEmergencyEnabled||pendingId!=null)return;
                 if (!s.ModuleVideoAirport) { _recovery = new DownloadRecovery(); return; }
                 string group = s.PrimaryGroupName;
                 if (_stopping || !_shouldRunCore || _wifiBypassActive || string.IsNullOrEmpty(group) ||
@@ -464,6 +470,7 @@ namespace CareyClash.Service
                     SelectProxyInMihomo(settings, settings.AiGroupName, "REJECT");
                     continue;
                 }
+                if(!ai&&settings.WarpEmergencyEnabled){SelectProxyInMihomo(settings,settings.PrimaryGroupName,WarpConfig.Name);continue;}
                 if (!ai && (settings.PrimaryGroupName == settings.AiGroupName || settings.PrimaryGroupName == "GLOBAL" || ResumeTemporary(settings))) continue;
                 string group = ai ? settings.AiGroupName : settings.PrimaryGroupName;
                 string target = ai ? settings.DefaultAiNode : settings.DefaultDownloadNode;
@@ -482,6 +489,7 @@ namespace CareyClash.Service
         {
             try
             {
+                if(settings.WarpEmergencyEnabled){SelectProxyInMihomo(settings,settings.PrimaryGroupName,WarpConfig.Name);return;}
                 if (ResumeTemporary(settings)) return;
                 var candidates = FetchSelectableNodes(settings);
                 if (candidates.Count == 0) return;
@@ -635,6 +643,7 @@ namespace CareyClash.Service
 
         private void SelectProxyInMihomo(AppSettings settings, string groupName, string nodeName)
         {
+            if(nodeName==WarpConfig.Name&&(!settings.WarpEmergencyEnabled||groupName!="CareyProxy"))throw new InvalidOperationException();
             string enc = Uri.EscapeDataString(groupName);
             string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "name", nodeName } });
             LoopbackHttp("PUT", settings.ControllerPort, "/proxies/" + enc, body, settings.ControllerSecret, 3000);
@@ -817,7 +826,8 @@ namespace CareyClash.Service
 
                 var psi = new ProcessStartInfo();
                 psi.FileName = AppPaths.CoreExePath;
-                psi.Arguments = string.Format("-d \"{0}\" -f \"{1}\"", AppPaths.DataDir, AppPaths.RuntimeConfigPath);
+                string used=WarpConfig.ForCore(AppPaths.RuntimeConfigPath);
+                psi.Arguments = string.Format("-d \"{0}\" -f \"{1}\"", AppPaths.DataDir, used);
                 psi.WorkingDirectory = AppPaths.DataDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -829,7 +839,11 @@ namespace CareyClash.Service
                 _coreProcess.OutputDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) AppendCoreLog(e.Data); };
                 _coreProcess.ErrorDataReceived += delegate(object s, DataReceivedEventArgs e) { if (!string.IsNullOrEmpty(e.Data)) AppendCoreLog("[ERR] " + e.Data); };
 
-                _coreProcess.Start();
+                try{_coreProcess.Start();}
+                catch{WarpConfig.Release(used,AppPaths.RuntimeConfigPath);throw;}
+                if(used!=AppPaths.RuntimeConfigPath)ThreadPool.QueueUserWorkItem(delegate{
+                    WaitForControllerReady(settings,10000);WarpConfig.Release(used,AppPaths.RuntimeConfigPath);
+                });
                 try { _coreProcess.PriorityClass = ProcessPriorityClass.High; } catch { }
                 _tunMetricLockedLogged = false;
                 _coreProcess.BeginOutputReadLine();
@@ -1369,8 +1383,7 @@ namespace CareyClash.Service
             {
                 ConfigBuilder.RebuildFromSaved(settings);
                 if (!IsCoreProcessAlive()) return false;
-                string body = new JavaScriptSerializer().Serialize(new Dictionary<string, string> { { "path", AppPaths.RuntimeConfigPath } });
-                LoopbackHttp("PUT", settings.ControllerPort, "/configs?force=true", body, settings.ControllerSecret, 6000);
+                ReloadFile(settings);
                 ApplyConfiguredDefaults(settings);
                 Log("Mihomo hot-reloaded runtime_config.yaml with 0ms TUN vacuum.");
                 return true;
@@ -1825,11 +1838,15 @@ namespace CareyClash.Service
                 string path = (ctx.Request.Url.AbsolutePath ?? "/").TrimEnd('/').ToLowerInvariant();
                 var settings = SettingsStore.Load();
 
-                if(LocalAgent(ctx,path))return;
+                if(FeatureRequest(ctx,path)||LocalAgent(ctx,path))return;
+                if(pendingId!=null&&path!=""&&path!="/status"){
+                    WriteJson(ctx.Response,409,AgentJson.Encode(AgentJson.Fail("confirmation_pending")));return;
+                }
                 if (path == "" || path == "/status")
                 {
                     var st = new DaemonStatus();
                     st.ServiceReachable = true;
+                    st.pendingConfirm=Pending();st.WarpEmergencyEnabled=settings.WarpEmergencyEnabled;st.netwatchAnomalyCount=anomalyCount;
                     st.CoreRunning = IsCoreProcessAlive();
                     lock (_coreLock) { st.CorePid = (_coreProcess != null && !_coreProcess.HasExited) ? _coreProcess.Id : 0; }
                     st.TunEnabled = settings.TunEnabled;
@@ -1837,7 +1854,7 @@ namespace CareyClash.Service
                     st.Mode = settings.Mode;
                     st.PrimaryGroup = settings.PrimaryGroupName;
                     st.AiGroup = settings.AiGroupName;
-                    st.ActiveAiNode = _activeAiNode;
+                    st.ActiveAiNode = AgentJson.Safe(_activeAiNode);
                     st.ActiveWifiSsid = _activeWifiSsid;
                     st.WifiBypassActive = _wifiBypassActive;
                     st.LastHealTime = _lastHealTime;
@@ -1845,7 +1862,7 @@ namespace CareyClash.Service
                     st.HealCount = _healCount;
                     st.DownloadRecovery = _downloadMessage;
                     st.HealthState = st.CoreRunning ? _healthState : "stopped";
-                    st.LastError = _lastError;
+                    st.LastError = AgentJson.Safe(_lastError);
                     st.AiHealthy = _aiHealthy;
                     st.AiExitIp = _aiExitIp;
                     st.AiIpDriftDetected = _aiIpDriftDetected;
@@ -2043,7 +2060,7 @@ namespace CareyClash.Service
                         _serviceLogWrites = 0;
                         RotateLogIfNeeded(AppPaths.ServiceLogPath);
                     }
-                    File.AppendAllText(AppPaths.ServiceLogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [SVC] " + msg + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(AppPaths.ServiceLogPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " [SVC] " + AgentJson.Safe(msg) + Environment.NewLine, Encoding.UTF8);
                 }
             }
             catch { }
@@ -2060,7 +2077,7 @@ namespace CareyClash.Service
                         _coreLogWrites = 0;
                         RotateLogIfNeeded(AppPaths.CoreLogPath);
                     }
-                    File.AppendAllText(AppPaths.CoreLogPath, msg + Environment.NewLine, Encoding.UTF8);
+                    File.AppendAllText(AppPaths.CoreLogPath, AgentJson.Safe(msg) + Environment.NewLine, Encoding.UTF8);
                 }
             }
             catch { }

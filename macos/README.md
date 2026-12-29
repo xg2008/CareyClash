@@ -1,8 +1,16 @@
-# CareyClash-Mac v1.03（Open-Source 公开版）
+# CareyClash-Mac v1.06（Open-Source 公开版）
 
-原生 **Swift + SwiftUI + AppKit** 与 **Mihomo (Clash Meta)** 内核打造的 macOS 双通道代理客户端，支持固定出口和独立下载通道。
+原生 **Swift + SwiftUI + AppKit** 与 **Mihomo (Clash Meta)** 内核打造的 macOS 双通道代理客户端，支持固定出口、独立下载通道、AI CLI/MCP 接管、NetWatch 实时网络诊断、iPhone 二维码同步与 WARP 应急逃生。
 
-## v1.03 桌面版
+## v1.06 核心升级
+
+- **NetWatch 实时网络监测与深度诊断**：60 秒双向带宽波形（下载绿向上 / 上传蓝向下）、按进程聚合实时连接（一键走 AI / 下载 / 直连 / 断开）、AI 四大平台真实 HTTPS 体检（Claude / Gemini / OpenAI / GitHub）、一键深度诊断（DNS / 主权直连 / 直连与代理抖动丢包 / 可选 Traceroute）以及零弹窗静默异常角标。
+- **iPhone 一键扫码同步（Shadowrocket `.conf` & Stash `.yaml`）**：基于当前规则与分流模块纯本地零凭据导出（绝对不含订阅链接/密码/私钥），通过仅限局域网与 Tailscale 的 10 分钟临时只读链接 + 原生 `CoreImage` 二维码直接导入手机。
+- **自定义规则可视化重排 & 60 秒手动改动自动回滚**：所有自定义规则支持上移/下移/删除，严格位于置顶主权直连保护下方；高风险手动改动启用预快照 + `mihomo -t` 干跑 + 顶部非模态 60 秒确认条，未确认或内核异常自动回滚。
+- **Cloudflare WARP 应急逃生通道（默认关闭 · 隔离 `CareyAI`）**：支持内置 Mihomo 零依赖 WireGuard（免账号免费注册 + `0600` 受限存储）与可选 MASQUE `usque`；硬不变量保证 **绝不触碰 `CareyAI` 谷歌新加坡固定出口**。
+- **AI 接管升级（7 个 MCP 工具）**：新增 `careyclash_warp` 工具与 `diag netwatch/ai-check/diagnose/traceroute/close-conn`、`mobile export`、`rule reorder`、`control confirm-config/rollback-pending`；继续保持默认关闭、限时写入租约、`CareyAI` 硬锁、主权直连保护与失联自动回滚。
+
+## v1.03–v1.05 桌面版基础特性
 
 在规则模式下，未匹配的外网请求走固定出口组。专用文件下载域名跟随下载组，订阅提供的分流规则由本机规则替代。本机自定义规则仍优先，请核对已有的手动直连和下载例外。全局、直连和受信任 Wi-Fi 旁路不受此策略保护。节点名称固定也无法保证供应商一直提供同一个出口 IP。
 

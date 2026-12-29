@@ -120,7 +120,7 @@ namespace CareyClash.Shared
         public static string Safe(string text)
         {
             if(String.IsNullOrEmpty(text))return "";
-            if(Regex.IsMatch(text,@"(?i)(?:[a-z][a-z0-9+.-]{0,20}://|bearer|secret|password|passwd|uuid|token|authorization|[?&]\w+=|[0-9a-f]{32,}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[\r\n])"))return "[redacted]";
+            if(Regex.IsMatch(text,@"(?i)(?:[a-z][a-z0-9+.-]{0,20}://|private[-_ ]?key|[A-Za-z0-9+/]{43}=|bearer|secret|password|passwd|uuid|token|authorization|[?&]\w+=|[0-9a-f]{32,}|[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|[\r\n])"))return "[redacted]";
             return text;
         }
         public static string Snippet(string exe)

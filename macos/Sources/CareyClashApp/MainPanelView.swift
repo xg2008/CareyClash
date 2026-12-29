@@ -64,6 +64,52 @@ struct MainPanelView: View {
                     }
                     .frame(height: 44)
 
+                    // Row 0.5: Non-Modal Inline 60s Guarded Config Confirmation Banner (NEVER modal popup!)
+                    if let pending = vm.status.pendingConfirm, pending.active {
+                        HStack(spacing: 8) {
+                            Text("⏱ 配置已生效（\(pending.remainingSec)s 后自动回滚）")
+                                .font(.system(size: 10.8, weight: .semibold))
+                                .foregroundColor(vm.isDark ? Color(red: 253/255, green: 230/255, blue: 138/255) : Color(red: 146/255, green: 64/255, blue: 14/255))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Button("保留") { vm.confirmPendingConfig() }
+                                .font(.system(size: 10.4, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(CCTheme.emerald)
+                                .cornerRadius(7)
+                                .buttonStyle(.plain)
+                            Button("回滚") { vm.rollbackPendingConfig() }
+                                .font(.system(size: 10.4, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(CCTheme.rose)
+                                .cornerRadius(7)
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(CCTheme.amber.opacity(vm.isDark ? 0.22 : 0.16))
+                        .overlay(Rectangle().fill(CCTheme.amber.opacity(0.45)).frame(height: 1), alignment: .bottom)
+                    } else if vm.status.warpEnabled {
+                        HStack(spacing: 6) {
+                            Text("🛡 WARP 应急逃生已启用（仅下载通道 · CareyAI 隔离保护）")
+                                .font(.system(size: 10.4, weight: .semibold))
+                                .foregroundColor(CCTheme.amber)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("管理") { vm.activeSheet = .warpEscape }
+                                .font(.system(size: 10.2, weight: .bold))
+                                .foregroundColor(CCTheme.iosBlue)
+                                .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(CCTheme.amber.opacity(vm.isDark ? 0.14 : 0.10))
+                    }
+
                     // Row 1: 4 Content Pages
                     Group {
                         switch vm.activeTab {

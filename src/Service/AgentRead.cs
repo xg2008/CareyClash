@@ -103,11 +103,15 @@ namespace CareyClash.Service
             if(!int.TryParse(a.Get("limit"),out limit))limit=30;
             limit=Math.Min(Math.Max(1,limit),200);
             switch(op){
+                case "netwatch-snapshot":return Netwatch(s);
+                case "traceroute":return Trace(a.Get("host","1.1.1.1"));
+                case "ai-health":case "full-diagnose":
+                    return Diagnose(s,op=="full-diagnose",a.ContainsKey("includeTraceroute")&&(bool)a["includeTraceroute"]);
                 case "status":
                     string ai=AgentJson.Safe(Current(s,s.AiGroupName));
                     bool live;
                     var rules=Rules(s,out live);
-                    return new {ok=true,version=AppSettings.AppVersion,platform="windows",coreRunning=IsCoreProcessAlive(),
+                    return new {ok=true,version=AppSettings.AppVersion,platform="windows",pendingConfirm=Pending(),warp=warp.Status(s),netwatchAnomalyCount=anomalyCount,coreRunning=IsCoreProcessAlive(),
                         tunEnabled=s.TunEnabled,systemProxyEnabled=!s.DisableSystemProxy,mode=AgentJson.Safe(s.Mode),
                         activeAiNode=ai,activeRelayNode=AgentJson.Safe(Current(s,"CareyRelay")),activeDownloadNode=AgentJson.Safe(Current(s,s.PrimaryGroupName)),
                         aiExitIp=AgentJson.Safe(_aiExitIp),aiHealthy=_aiHealthy,aiIpDriftDetected=_aiIpDriftDetected,skylineRegion=SkylineRegion.FromNode(ai),

@@ -3,15 +3,15 @@ using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.05")]
+[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.06")]
 
 namespace CareyClash.Shared
 {
     public partial class AppSettings
     {
-        public const string AppVersion = "1.05";
+        public const string AppVersion = "1.06";
         public const string EditionTag = "公开版";
         public const string DefaultBuiltInSubUrl = "";
         public const string DefaultGoogleSubUrl = "";
@@ -89,6 +89,7 @@ namespace CareyClash.Shared
         public AppSettings()
         {
             AgentDefaults();
+            WarpMode="wireguard";WarpEndpoint=WarpConfig.DefaultEndpoint;
             SubscriptionUrl = DefaultBuiltInSubUrl;
             SubscriptionName = "AI + 下载双代理通道";
             GoogleLandingSubUrl = DefaultGoogleSubUrl;
@@ -170,6 +171,9 @@ namespace CareyClash.Shared
 
     public class DaemonStatus
     {
+        public PendingConfigConfirm pendingConfirm {get;set;}
+        public int netwatchAnomalyCount {get;set;}
+        public bool WarpEmergencyEnabled {get;set;}
         public bool ServiceReachable { get; set; }
         public bool CoreRunning { get; set; }
         public int CorePid { get; set; }

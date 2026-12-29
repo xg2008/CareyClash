@@ -4,7 +4,7 @@ $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 $stageDir = if ($OutputDirectory) { $OutputDirectory } else { $RootDir }
 $define = if ($PrivateBuild) { "/define:PRIVATE" } else { "/define:PUBLIC" }
-Write-Host "CareyClash v1.05"
+Write-Host "CareyClash v1.06"
 $fwDir = Join-Path $env:SystemRoot "Microsoft.NET\Framework64\v4.0.30319"
 if (-not (Test-Path (Join-Path $fwDir "csc.exe"))) {
     $fwDir = Join-Path $env:SystemRoot "Microsoft.NET\Framework\v4.0.30319"
@@ -18,22 +18,22 @@ Write-Host "[1/4] Generating calligraphy C icon & compiling latest binaries ..."
 $iconFile = Join-Path $RootDir "assets\careyclash.ico"
 
 # Compile CareyClashService.exe into stageDir (never touches running service!)
-& $csc /nologo /codepage:65001 /optimize+ /target:exe /out:"$stageDir\CareyClashService.exe" `
+& $csc /nologo /langversion:5 /codepage:65001 /optimize+ /target:exe /out:"$stageDir\CareyClashService.exe" `
     /r:System.dll /r:System.Core.dll /r:System.ServiceProcess.dll /r:System.Web.Extensions.dll `
-    /r:System.Security.dll $define "src\Shared\*.cs" "src\Service\*.cs"
+    /r:System.Security.dll /r:System.Numerics.dll $define "src\Shared\*.cs" "src\Service\*.cs"
 if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] Failed to compile CareyClashService.exe" -ForegroundColor Red; exit 1 }
 
-& $csc /nologo /codepage:65001 /optimize+ /target:exe /out:"$stageDir\careyclash-cli.exe" $define /r:System.Web.Extensions.dll /r:System.Core.dll "src\Shared\*.cs" "src\Cli\*.cs"
+& $csc /nologo /langversion:5 /codepage:65001 /optimize+ /target:exe /out:"$stageDir\careyclash-cli.exe" /resource:SKILL.md,careyclash.skill $define /r:System.Web.Extensions.dll /r:System.Core.dll "src\Shared\*.cs" "src\Cli\*.cs"
 if ($LASTEXITCODE) { throw "CLI build failed" }
 $appArgs = @(
-    "/nologo", "/codepage:65001", "/optimize+", "/target:winexe", "/out:$stageDir\CareyClash.exe",
+    "/nologo", "/langversion:5", "/codepage:65001", "/optimize+", "/target:winexe", "/out:$stageDir\CareyClash.exe",
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Drawing.dll", "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll",
     "/r:System.Xaml.dll",
     "/r:$wpfDir\PresentationFramework.dll",
     "/r:$wpfDir\PresentationCore.dll",
     "/r:$wpfDir\WindowsBase.dll",
-    "/define:$(if ($PrivateBuild) { 'PRIVATE' } else { 'PUBLIC' })", "src\Shared\Agent.cs", "src\Shared\Upgrade.cs", "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
-    "src\App\AgentSettings.cs", "src\App\CitySkylineControl.cs", "src\App\DeskGlass.cs", "src\App\GlassBlur.cs", "src\App\PanelWindow.cs",
+    "/define:$(if ($PrivateBuild) { 'PRIVATE' } else { 'PUBLIC' })", "src\Shared\MobileSync.cs", "src\Shared\WarpConfig.cs", "src\Shared\Agent.cs", "src\Shared\Upgrade.cs", "src\Shared\Models.cs", "src\Shared\I18n.cs", "src\Shared\TrafficStore.cs", "src\Shared\ConfigBuilder.cs",
+    "src\App\NetworkPanel.cs", "src\App\QrMatrix.cs", "src\App\AgentSettings.cs", "src\App\CitySkylineControl.cs", "src\App\DeskGlass.cs", "src\App\GlassBlur.cs", "src\App\PanelWindow.cs",
     "src\App\CoreClient.cs", "src\App\FeatureWindows.cs", "src\App\Program.cs", "src\App\MainWindow.cs"
 )
 $appArgs += @("/r:System.Runtime.WindowsRuntime.dll", "/r:System.Runtime.InteropServices.WindowsRuntime.dll",

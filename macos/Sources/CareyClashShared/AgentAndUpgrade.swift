@@ -712,13 +712,14 @@ public enum AgentSkillTemplate {
         description: Diagnose routing, inspect nodes, manage custom rules, and trigger self-healing in CareyClash via native CLI / MCP with dry-run previews and snapshot rollback.
         ---
 
-        # CareyClash AI Agent Control
+        # CareyClash v\(AppSettings.appVersion) AI Agent Control
 
-        CareyClash exposes a native `careyclash-cli` and MCP server (`stdio` and optional Tailscale Streamable HTTP on port `29093`).
+        CareyClash exposes a native `careyclash-cli` and MCP server (`stdio` and optional Tailscale Streamable HTTP on port `29093`) with 7 tools:
+        - `careyclash_status`, `careyclash_nodes`, `careyclash_routing` (incl. `rule-reorder`), `careyclash_diagnostics` (incl. `netwatch-snapshot`, `ai-health`, `full-diagnose`, `traceroute`, `close-conn`), `careyclash_control` (incl. `confirm-config`, `rollback-pending`), `careyclash_audit`, `careyclash_warp` (emergency escape only, NEVER touches `CareyAI`).
 
         ## Safety Workflow
-        1. Always start with `careyclash_status` or `careyclash_routing` (`action: "explain"`) before modifying anything.
-        2. Before any mutating call (`rule-add`, `select-download`, `mode-set`, `rollback-apply`), run with `"dryRun": true` first and inspect `warnings` and `diffSummary`.
+        1. Always start with `careyclash_status`, `careyclash_diagnostics` (`netwatch-snapshot` / `ai-health` / `full-diagnose`), or `careyclash_routing` (`explain`) before modifying anything.
+        2. Before any mutating call (`rule-add`, `rule-reorder`, `select-download`, `mode-set`, `warp.enable`, `rollback-apply`), run with `"dryRun": true` first and inspect `warnings` and `diffSummary`.
         3. Record the returned `snapshotId` after writes. If anything looks wrong, roll back via `careyclash_audit` (`action: "rollback-apply"`).
         4. Never attempt to bypass the `CareyAI` fixed exit lock (`ai_node_locked`) or Tailscale/LAN sovereignty direct rules (`sovereignty_protected`).
 
@@ -730,6 +731,11 @@ public enum AgentSkillTemplate {
         ## CLI Quick Reference
         ```bash
         \(cliPath) status --json
+        \(cliPath) diag netwatch --json
+        \(cliPath) diag ai-check --json
+        \(cliPath) diag diagnose --json
+        \(cliPath) mobile export --format shadowrocket --json
+        \(cliPath) warp status --json
         \(cliPath) route explain --host example.com --port 443 --json
         \(cliPath) rule add --type DOMAIN-SUFFIX --value example.com --target DIRECT --dry-run --json
         \(cliPath) audit list --limit 10 --json

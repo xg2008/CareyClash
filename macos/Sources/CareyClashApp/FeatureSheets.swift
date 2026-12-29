@@ -65,6 +65,8 @@ struct SheetOverlayContainer: View {
         case .backupRestore: return "备份与恢复"
         case .disclaimer: return "免责声明"
         case .agentControl: return "AI 接管（CLI / MCP）与审计回滚"
+        case .mobileQr: return "扫码同步到 iPhone（小火箭 / Stash）"
+        case .warpEscape: return "WARP 应急逃生通道（默认关闭）"
         }
     }
 
@@ -83,6 +85,8 @@ struct SheetOverlayContainer: View {
         case .backupRestore: BackupRestoreSheetBody(vm: vm)
         case .disclaimer: DisclaimerSheetBody(vm: vm)
         case .agentControl: AgentControlSheetBody(vm: vm)
+        case .mobileQr: MobileQrSheetBody(vm: vm)
+        case .warpEscape: WarpEscapeSheetBody(vm: vm)
         }
     }
 }
@@ -234,32 +238,53 @@ private struct RulesSheetBody: View {
             .background(theme.card)
             .cornerRadius(13)
 
+            // Locked Sovereignty Direct Protection Header (Cannot be reordered above)
+            HStack(spacing: 6) {
+                Text("🔒 主权直连保护已置顶（Tailscale / 局域网 / T3 中继永久最高优先级）")
+                    .font(.system(size: 10.2, weight: .semibold))
+                    .foregroundColor(CCTheme.emerald)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(CCTheme.emerald.opacity(vm.isDark ? 0.14 : 0.10))
+            .cornerRadius(10)
+
             let rows = buildRows()
+            let customCount = vm.settings.customRules.count
             VStack(spacing: 0) {
                 ForEach(Array(rows.enumerated()), id: \.element.id) { idx, item in
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
                         let accent: Color = item.target == "{AI}" ? CCTheme.indigo : (item.target == "DIRECT" ? CCTheme.iosBlue : CCTheme.emerald)
                         BrandFaviconBadge(domain: item.domain, accent: accent)
 
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.domain)
-                                .font(.system(size: 11.8, weight: .semibold))
+                                .font(.system(size: 11.4, weight: .semibold))
                                 .foregroundColor(theme.textPrimary)
                                 .lineLimit(1)
-                            let lbl = item.target == "{AI}" ? "AI代理通道" : (item.target == "DIRECT" ? "直连" : (item.target == "REJECT" ? "屏蔽" : "下载代理通道"))
-                            Text("\(item.isCustom ? "自定义" : "内置") · \(lbl)")
-                                .font(.system(size: 10))
+                            let lbl = item.target == "{AI}" ? "AI代理" : (item.target == "DIRECT" ? "直连" : (item.target == "REJECT" ? "屏蔽" : "下载代理"))
+                            Text("\(item.isCustom ? "自定义 #\(idx + 1)" : "内置") · \(lbl)")
+                                .font(.system(size: 9.8))
                                 .foregroundColor(theme.textSub)
                         }
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 3)
                         HStack(spacing: 3) {
+                            if item.isCustom && customCount > 1 {
+                                if idx > 0 {
+                                    miniPill("↑", active: false, col: theme.textSub) { moveCustomRule(from: idx, to: idx - 1) }
+                                }
+                                if idx < customCount - 1 {
+                                    miniPill("↓", active: false, col: theme.textSub) { moveCustomRule(from: idx, to: idx + 1) }
+                                }
+                            }
                             miniPill("AI", active: item.target == "{AI}", col: CCTheme.indigo) { setDomainRule(item.domain, target: "{AI}") }
                             miniPill("下载", active: item.target == "{PROXY}", col: CCTheme.emerald) { setDomainRule(item.domain, target: "{PROXY}") }
                             miniPill("直连", active: item.target == "DIRECT", col: CCTheme.iosBlue) { setDomainRule(item.domain, target: "DIRECT") }
                             if item.isCustom {
                                 miniPill("删", active: false, col: CCTheme.rose) {
                                     vm.settings.customRules.removeAll { $0 == item.rawLine }
-                                    vm.saveSettings(hotReloadIfRunning: true)
+                                    vm.applyGuardedSettings(reason: "删除自定义规则 \(item.domain)")
                                 }
                             }
                         }
@@ -274,10 +299,17 @@ private struct RulesSheetBody: View {
         }
     }
 
+    private func moveCustomRule(from: Int, to: Int) {
+        guard from >= 0, to >= 0, from < vm.settings.customRules.count, to < vm.settings.customRules.count else { return }
+        let item = vm.settings.customRules.remove(at: from)
+        vm.settings.customRules.insert(item, at: to)
+        vm.applyGuardedSettings(reason: "调整自定义规则顺序")
+    }
+
     private func setDomainRule(_ dom: String, target: String) {
         vm.settings.customRules.removeAll { $0.lowercased().contains(",\(dom),") }
         vm.settings.customRules.insert("DOMAIN-SUFFIX,\(dom),\(target)", at: 0)
-        vm.saveSettings(hotReloadIfRunning: true)
+        vm.applyGuardedSettings(reason: "更新分流规则 \(dom) -> \(target)")
     }
 
     private func buildRows() -> [RuleRow] {

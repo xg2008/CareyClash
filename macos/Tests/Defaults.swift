@@ -16,7 +16,7 @@ guard ProcessInfo.processInfo.environment["CAREYCLASH_DATA_DIR"]?.contains("/.bu
 }
 var settings = try decode("{}")
 check(settings.privateProfileEnabled == AppSettings.isPrivateEdition)
-check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.05 · 私有配置" : "v1.05 · 公开版"))
+check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.06 · 私有配置" : "v1.06 · 公开版"))
 check(settings.defaultAiNode.isEmpty && settings.defaultDownloadNode.isEmpty)
 let legacy = try decode(#"{"DefaultTaiwanNode":"legacy","SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","UsQuotaExhaustedMonth":"2020-03"}"#)
 check(legacy.defaultDownloadNode == "legacy" && legacy.privateProfileEnabled)
@@ -25,7 +25,7 @@ check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":""}"#).defau
 check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":"new"}"#).defaultTaiwanNode == "new")
 check(try decode(#"{"DefaultAiNode":"demo","PrivateProfileEnabled":false}"#).privateProfileEnabled == false)
 let windows = try decode(#"{"DefaultAiNode":"A","DefaultDownloadNode":"B","PrivateProfileEnabled":true,"SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","GitHubRepo":"obsolete"}"#)
-check(windows.versionLabel == "v1.05 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
+check(windows.versionLabel == "v1.06 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
 check(SettingsStore.save(windows))
 check(SettingsStore.load() == windows)
 try #"{"defaultAiNode":"x","defaultTaiwanNode":"y","privateProfileEnabled":true,"subscriptionUrl":"z"}"#.write(toFile: AppPaths.settingsPath, atomically: true, encoding: .utf8)
@@ -196,5 +196,103 @@ let staleHandoff = UpgradeHandoff(version: "1.05", createdAtUtc: pastLease, ttlS
 check(!staleHandoff.isFresh(now: now))
 UpgradeHandoff.clear()
 check(UpgradeHandoff.load() == nil)
+
+// v1.06 Shared Unit Assertions (NetWatch, Mobile Sync, Guarded Config, WARP + CareyAI Hard Isolation)
+check(AppSettings.appVersion == "1.06")
+let freshSettings = AppSettings()
+check(!freshSettings.warpEmergencyEnabled && freshSettings.warpMode == "wireguard")
+
+// Backward-compatible decode from pre-v1.06 JSON (no warp fields)
+let legacyJson = #"{"Mode":"rule","ServicePort":29091}"#.data(using: .utf8)!
+let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: legacyJson)
+check(!decodedLegacy.warpEmergencyEnabled && decodedLegacy.warpMode == "wireguard" && decodedLegacy.warpEndpoint == "engage.cloudflareclient.com:2408")
+
+// Module A: NetWatchAnalyzer
+check(NetWatchAnalyzer.validateTracerouteHost("1.1.1.1") == "1.1.1.1")
+check(NetWatchAnalyzer.validateTracerouteHost("claude.ai") == "claude.ai")
+check(NetWatchAnalyzer.validateTracerouteHost("1.1.1.1; rm -rf /") == nil)
+check(NetWatchAnalyzer.validateTracerouteHost("$(whoami)") == nil)
+check(NetWatchAnalyzer.validateTracerouteHost("-m 1") == nil)
+
+let sampleTr = """
+ 1  192.168.1.1  1.245 ms
+ 2  *
+ 3  1.1.1.1  14.800 ms
+"""
+let parsedHops = NetWatchAnalyzer.parseTracerouteOutput(sampleTr)
+check(parsedHops.count == 3 && parsedHops[0].ip == "192.168.1.1" && parsedHops[1].timedOut && parsedHops[2].ip == "1.1.1.1")
+
+let jitter = NetWatchAnalyzer.computeJitter(target: "test", samples: [20, 30, nil, 40, 30])
+check(jitter.minMs == 20 && jitter.maxMs == 40 && jitter.avgMs == 30 && jitter.lossPct == 20 && jitter.jitterMs == 10)
+
+let mockConns = [
+    ActiveConnectionInfo(id: "c1", process: "Claude", host: "claude.ai", dstIp: "104.18.1.1", dstPort: "443", network: "tcp", rule: "MATCH", channel: "DIRECT", upBytes: 100, downBytes: 500, durationSec: 12),
+    ActiveConnectionInfo(id: "c2", process: "curl", host: "dl.google.com", dstIp: "142.250.1.1", dstPort: "443", network: "tcp", rule: "DOMAIN-SUFFIX", channel: "CareyProxy", upBytes: 50, downBytes: 9000, durationSec: 5)
+]
+let aggOff = NetWatchAnalyzer.aggregate(connections: mockConns, aiGroup: "CareyAI", aiIpGuardEnabled: true, aiIpDriftDetected: true, lockedAiExitIp: "198.51.100.1")
+check(aggOff.processes.count == 2 && aggOff.processes[0].process == "curl")
+check(aggOff.anomalies.contains(where: { $0.code == "ai_domain_off_channel" }))
+check(aggOff.anomalies.contains(where: { $0.code == "exit_ip_mismatch" }))
+
+// Module B: MobileSyncExporter (Shadowrocket .conf & Stash .yaml, zero secrets)
+var exportSettings = AppSettings()
+exportSettings.subscriptionUrl = "https://" + "secret-sub.invalid" + "/api/v1/client/subscribe" + "?token=TOPSECRET999"
+exportSettings.customRules = ["DOMAIN-SUFFIX,demo.example.org,{AI}", "PROCESS-NAME,Tailscale,DIRECT"]
+let sr = MobileSyncExporter.export(settings: exportSettings, format: "shadowrocket")
+check(sr.filename == "CareyClash_Shadowrocket_Sync.conf")
+check(sr.content.contains("[General]") && sr.content.contains("[Rule]") && sr.content.contains("IP-CIDR,100.64.0.0/10,DIRECT,no-resolve"))
+check(sr.content.contains("DOMAIN-SUFFIX,demo.example.org,CareyAI") && !sr.content.contains("PROCESS-NAME"))
+check(!sr.content.contains("TOPSECRET999") && !sr.content.contains("secret-sub.invalid"))
+
+let st = MobileSyncExporter.export(settings: exportSettings, format: "stash")
+check(st.filename == "CareyClash_Stash_Sync.yaml")
+check(st.content.contains("rules:") && st.content.contains("DOMAIN-SUFFIX,t3coderelay.com,DIRECT") && !st.content.contains("TOPSECRET999"))
+
+// Module D: WARP RFC 7748 X25519 Test Vector + Reserved Decode + 0600 Storage + CareyAI Hard Isolation
+let rfcPrivHex = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"
+let rfcPubHex = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+func hexToData(_ h: String) -> Data {
+    var d = Data()
+    var idx = h.startIndex
+    while idx < h.endIndex {
+        let next = h.index(idx, offsetBy: 2)
+        d.append(UInt8(h[idx..<next], radix: 16)!)
+        idx = next
+    }
+    return d
+}
+let derivedPubB64 = try WarpCrypto.derivePublicKeyBase64(fromPrivateKeyRaw: hexToData(rfcPrivHex))
+check(derivedPubB64 == hexToData(rfcPubHex).base64EncodedString())
+check(WarpCrypto.decodeReserved(clientIdBase64: Data([12, 34, 56]).base64EncodedString()) == [12, 34, 56])
+
+var testCreds = WarpCredentials()
+testCreds.deviceId = "dev-12345678-test"
+testCreds.privateKey = hexToData(rfcPrivHex).base64EncodedString()
+testCreds.publicKey = derivedPubB64
+testCreds.reserved = [12, 34, 56]
+check(WarpCredentialsStore.save(testCreds))
+let fileAttrs = try FileManager.default.attributesOfItem(atPath: AppPaths.warpCredentialsPath)
+let posixPerm = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+check((posixPerm & 0o777) == 0o600)
+check(WarpCredentialsStore.load()?.deviceId == testCreds.deviceId)
+
+// HARD INVARIANT: WARP enabled injects CareyWarpEscape into proxies & CareyProxy/CareyAutoFailover, NEVER into CareyAI!
+settings.warpEmergencyEnabled = true
+settings.warpMode = "wireguard"
+let warpYaml = try render(block)
+check(warpYaml.contains("name: \"CareyWarpEscape\"") && warpYaml.contains("type: wireguard") && warpYaml.contains("reserved: [12, 34, 56]"))
+check(warpYaml.contains("CareyWarpEscape"))
+if let aiRange = warpYaml.range(of: "  - name: \"CareyAI\"\n") {
+    let afterAi = warpYaml[aiRange.upperBound...]
+    let nextGroupEnd = afterAi.range(of: "\n  - name:")?.lowerBound ?? afterAi.range(of: "\nrules:")?.lowerBound ?? afterAi.endIndex
+    let aiSection = String(afterAi[..<nextGroupEnd])
+    check(!aiSection.contains("CareyWarpEscape"))
+} else {
+    check(false)
+}
+settings.warpMode = "masque"
+let masqueYaml = try render(block)
+check(masqueYaml.contains("type: socks5") && masqueYaml.contains("port: 29094"))
+settings.warpEmergencyEnabled = false
 
 print("PASS \(count) checks, \(AppSettings.editionTag)")

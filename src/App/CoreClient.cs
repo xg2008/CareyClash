@@ -1093,7 +1093,7 @@ namespace CareyClash.App
             return suggestions;
         }
 
-        public string ApplyNaturalRuleCommand(AppSettings settings, string cmd)
+        public string ApplyNaturalRuleCommand(AppSettings settings, string cmd, bool stageOnly=false)
         {
             string raw = (cmd ?? "").Trim();
             if (string.IsNullOrEmpty(raw)) throw new Exception("请输入规则指令，例如：直连 baidu.com、AI落地 claude.ai 或 机场 steamcontent.com");
@@ -1140,6 +1140,7 @@ namespace CareyClash.App
             }
 
             settings.CustomRules.Add(ruleLine);
+            if(stageOnly)return ruleLine;
             SettingsStore.Save(settings);
             HotReloadConfig(settings);
             return ruleLine;

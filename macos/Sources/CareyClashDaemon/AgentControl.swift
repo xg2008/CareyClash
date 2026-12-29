@@ -259,6 +259,8 @@ final class AgentControlEngine {
             rawResult = handleControl(action: action, args: args, settings: settings, dryRun: dryRun, channel: channel)
         case "careyclash_audit":
             rawResult = handleAudit(action: action, args: args, settings: settings, effectivePerm: permState.effective, dryRun: dryRun, channel: channel)
+        case "careyclash_warp":
+            rawResult = handleWarp(action: action, args: args, settings: settings, dryRun: dryRun, channel: channel)
         default:
             rawResult = makeError(code: "unknown_tool", message: "未知工具：\(name)")
         }
@@ -307,7 +309,13 @@ final class AgentControlEngine {
                 "agentRemoteEnabled": settings.agentRemoteEnabled,
                 "agentRemotePermission": remoteEff.effective.rawValue,
                 "agentRemoteLeaseExpiresAt": settings.agentRemoteLeaseExpiresAt,
-                "agentAllowAiNodeChange": settings.agentAllowAiNodeChange
+                "agentAllowAiNodeChange": settings.agentAllowAiNodeChange,
+                "pendingConfirmActive": st.pendingConfirm?.active ?? false,
+                "pendingConfirmRemainingSec": st.pendingConfirm?.remainingSec ?? 0,
+                "warpEnabled": settings.warpEmergencyEnabled,
+                "warpMode": settings.warpMode,
+                "warpRegistered": WarpCredentialsStore.load()?.isValid == true,
+                "netwatchAnomalyCount": st.netwatchAnomalyCount
             ]
         ]
     }
@@ -531,6 +539,37 @@ final class AgentControlEngine {
             AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_routing", action: action, dryRun: false, ok: reloadOk, summary: "切换规则 \(rule.value) -> \(enabled)", snapshotId: snapId))
             return ["ok": reloadOk, "snapshotId": snapId, "canUndo": !snapId.isEmpty, "data": ["id": id, "enabled": enabled]]
 
+        case "rule-reorder":
+            let ids = args["ids"] as? [String] ?? []
+            guard !ids.isEmpty else {
+                return makeError(code: "invalid_argument", message: "缺少规则顺序数组 ids")
+            }
+            var byId: [String: CustomAgentRule] = [:]
+            for r in settings.customAgentRules { byId[r.id] = r }
+            var reordered: [CustomAgentRule] = []
+            var seen: Set<String> = []
+            for id in ids {
+                if let r = byId[id], !seen.contains(id) {
+                    reordered.append(r)
+                    seen.insert(id)
+                }
+            }
+            for r in settings.customAgentRules where !seen.contains(r.id) {
+                reordered.append(r)
+            }
+            if dryRun {
+                return ["ok": true, "dryRun": true, "valid": true, "warnings": [], "diffSummary": "重排 \(reordered.count) 条自定义规则顺序（主权直连规则始终置顶不可越权）", "wouldReload": true]
+            }
+            mutationLock.lock(); defer { mutationLock.unlock() }
+            let snap = SnapshotStore.create(settings: settings, reason: "rule-reorder (\(reordered.count) rules)")
+            var updated = settings
+            updated.customAgentRules = reordered
+            SettingsStore.save(updated)
+            let reloadOk = reloadWithAutoRollback(snapshotId: snap?.id ?? "", settings: updated, channel: channel)
+            let snapId = snap?.id ?? ""
+            AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_routing", action: action, dryRun: false, ok: reloadOk, summary: "重排 \(reordered.count) 条自定义规则", snapshotId: snapId))
+            return ["ok": reloadOk, "snapshotId": snapId, "canUndo": !snapId.isEmpty, "data": ["order": reordered.map { $0.id }]]
+
         default:
             return makeError(code: "unknown_action", message: "careyclash_routing 不支持动作：\(action)")
         }
@@ -588,6 +627,41 @@ final class AgentControlEngine {
             engine.closeAllConnectionsForAgent(settings)
             AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_diagnostics", action: action, dryRun: false, ok: true, summary: "关闭全部代理连接"))
             return ["ok": true, "canUndo": false, "data": ["closed": true]]
+
+        case "netwatch-snapshot":
+            let snap = engine.netWatch.snapshot()
+            let data = (try? JSONEncoder().encode(snap)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+            return ["ok": true, "data": data]
+
+        case "ai-health":
+            let items = engine.netWatch.runAiHealthCheck()
+            let arr = (try? JSONEncoder().encode(items)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
+            return ["ok": true, "data": ["platforms": arr]]
+
+        case "full-diagnose":
+            let incTr = (args["includeTraceroute"] as? Bool) ?? false
+            let rep = engine.netWatch.runFullDiagnose(includeTraceroute: incTr)
+            let obj = (try? JSONEncoder().encode(rep)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? [:]
+            return ["ok": true, "data": obj]
+
+        case "traceroute":
+            let host = (args["host"] as? String ?? "1.1.1.1").trimmingCharacters(in: .whitespacesAndNewlines)
+            let tr = engine.netWatch.runTraceroute(host: host)
+            if !tr.ok {
+                return makeError(code: "invalid_argument", message: tr.error ?? "traceroute 失败")
+            }
+            let hops = (try? JSONEncoder().encode(tr.hops)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
+            return ["ok": true, "data": ["host": tr.host, "hops": hops]]
+
+        case "close-conn":
+            let cid = (args["id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cid.isEmpty else { return makeError(code: "invalid_argument", message: "缺少连接参数 id") }
+            if dryRun {
+                return ["ok": true, "dryRun": true, "valid": true, "warnings": [], "diffSummary": "断开单条代理连接 \(cid)", "wouldReload": false]
+            }
+            let ok = engine.netWatch.closeConnection(id: cid)
+            AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_diagnostics", action: action, dryRun: false, ok: ok, summary: "断开连接 \(cid)"))
+            return ["ok": ok, "data": ["id": cid, "closed": ok]]
 
         default:
             return makeError(code: "unknown_action", message: "careyclash_diagnostics 不支持动作：\(action)")
@@ -648,6 +722,14 @@ final class AgentControlEngine {
             AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_control", action: action, dryRun: false, ok: true, summary: "切换模式 \(settings.mode) -> \(mode)", snapshotId: snapId))
             return ["ok": true, "snapshotId": snapId, "canUndo": !snapId.isEmpty, "data": ["previous": settings.mode, "current": mode]]
 
+        case "confirm-config":
+            let res = engine.guardedConfig.confirm()
+            return ["ok": res.ok, "data": ["message": res.message]]
+
+        case "rollback-pending":
+            let res = engine.guardedConfig.rollbackPending()
+            return ["ok": res.ok, "data": ["message": res.message]]
+
         default:
             return makeError(code: "unknown_action", message: "careyclash_control 不支持动作：\(action)")
         }
@@ -698,6 +780,56 @@ final class AgentControlEngine {
 
         default:
             return makeError(code: "unknown_action", message: "careyclash_audit 不支持动作：\(action)")
+        }
+    }
+
+    // MARK: - Tool 7: careyclash_warp (Emergency Escape Hatch — Strict CareyAI Isolation)
+
+    private func handleWarp(action: String, args: [String: Any], settings: AppSettings, dryRun: Bool, channel: String) -> [String: Any] {
+        switch action {
+        case "status":
+            return ["ok": true, "data": engine.warpControl.status()]
+
+        case "test":
+            return ["ok": true, "data": engine.warpControl.test()]
+
+        case "register":
+            let ep = (args["endpoint"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if dryRun {
+                return ["ok": true, "dryRun": true, "valid": true, "warnings": [], "diffSummary": "向 Cloudflare 注册免账号免费 WARP 设备凭据并安全落盘（0600）", "wouldReload": false]
+            }
+            let res = engine.warpControl.register(endpointOverride: ep)
+            let ok = (res["ok"] as? Bool) ?? false
+            AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_warp", action: action, dryRun: false, ok: ok, summary: ok ? "WARP 免费凭据注册成功" : "WARP 注册失败"))
+            return res
+
+        case "enable", "disable":
+            let wantEnable = (action == "enable")
+            let mode = args["mode"] as? String
+            let ep = args["endpoint"] as? String
+            if dryRun {
+                return [
+                    "ok": true, "dryRun": true, "valid": true,
+                    "warnings": ["WARP 应急逃生仅用于下载与应急通道，严格隔离 CareyAI 固定出口"],
+                    "diffSummary": wantEnable ? "开启 WARP 应急逃生（\(mode ?? settings.warpMode)）" : "关闭 WARP 应急逃生",
+                    "wouldReload": true
+                ]
+            }
+            mutationLock.lock(); defer { mutationLock.unlock() }
+            let snap = SnapshotStore.create(settings: settings, reason: "warp-\(action)")
+            let res = engine.warpControl.toggle(enabled: wantEnable, mode: mode, endpoint: ep)
+            let ok = (res["ok"] as? Bool) ?? false
+            let snapId = snap?.id ?? ""
+            AuditStore.append(AgentAuditEntry(channel: channel, tool: "careyclash_warp", action: action, dryRun: false, ok: ok, summary: wantEnable ? "开启 WARP 应急逃生" : "关闭 WARP 应急逃生", snapshotId: snapId))
+            var out = res
+            if ok {
+                out["snapshotId"] = snapId
+                out["canUndo"] = !snapId.isEmpty
+            }
+            return out
+
+        default:
+            return makeError(code: "unknown_action", message: "careyclash_warp 不支持动作：\(action)")
         }
     }
 
@@ -769,6 +901,7 @@ final class AgentControlEngine {
         case "careyclash_diagnostics": return "egress"
         case "careyclash_control": return "reload"
         case "careyclash_audit": return "audit-list"
+        case "careyclash_warp": return "status"
         default: return ""
         }
     }
@@ -785,8 +918,14 @@ final class AgentControlEngine {
              ("careyclash_diagnostics", "dns-lookup"),
              ("careyclash_diagnostics", "http-probe"),
              ("careyclash_diagnostics", "egress"),
+             ("careyclash_diagnostics", "netwatch-snapshot"),
+             ("careyclash_diagnostics", "ai-health"),
+             ("careyclash_diagnostics", "full-diagnose"),
+             ("careyclash_diagnostics", "traceroute"),
              ("careyclash_audit", "audit-list"),
-             ("careyclash_audit", "snapshot-list"):
+             ("careyclash_audit", "snapshot-list"),
+             ("careyclash_warp", "status"),
+             ("careyclash_warp", "test"):
             return .readOnly
         case ("careyclash_nodes", "refresh-sub"),
              ("careyclash_control", "stop"):
@@ -836,16 +975,17 @@ final class AgentControlEngine {
             ],
             [
                 "name": "careyclash_routing",
-                "description": "Explain which rule and outbound handles a host/IP/process, or list/add/remove/toggle custom agent routing rules with sovereignty protection and snapshot rollback.",
+                "description": "Explain which rule and outbound handles a host/IP/process, or list/add/remove/toggle/reorder custom agent routing rules with sovereignty protection and snapshot rollback.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["explain", "rule-list", "rule-add", "rule-remove", "rule-toggle"]],
+                        "action": ["type": "string", "enum": ["explain", "rule-list", "rule-add", "rule-remove", "rule-toggle", "rule-reorder"]],
                         "host": ["type": "string"],
                         "ip": ["type": "string"],
                         "port": ["type": "integer"],
                         "process": ["type": "string"],
                         "id": ["type": "string"],
+                        "ids": ["type": "array", "items": ["type": "string"]],
                         "matchType": ["type": "string", "enum": ["DOMAIN", "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "IP-CIDR", "IP-CIDR6", "PROCESS-NAME"]],
                         "value": ["type": "string"],
                         "target": ["type": "string", "enum": ["DIRECT", "CareyAI", "DOWNLOAD", "REJECT"]],
@@ -858,13 +998,16 @@ final class AgentControlEngine {
             ],
             [
                 "name": "careyclash_diagnostics",
-                "description": "Inspect active/failed connections, recent logs, DNS lookup, HTTP probe, AI egress status, trigger self-heal, or close all proxy connections.",
+                "description": "Inspect NetWatch live bandwidth/process telemetry, AI 4-platform HTTPS health, full network diagnosis, traceroute, connections, logs, DNS lookup, HTTP probe, self-heal, or close connections.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["connections", "recent-failures", "logs", "dns-lookup", "http-probe", "egress", "heal", "close-all-conns"]],
+                        "action": ["type": "string", "enum": ["connections", "recent-failures", "logs", "dns-lookup", "http-probe", "egress", "heal", "close-all-conns", "netwatch-snapshot", "ai-health", "full-diagnose", "traceroute", "close-conn"]],
                         "domain": ["type": "string"],
                         "url": ["type": "string"],
+                        "host": ["type": "string"],
+                        "id": ["type": "string"],
+                        "includeTraceroute": ["type": "boolean", "default": false],
                         "limit": ["type": "integer"],
                         "dryRun": ["type": "boolean", "default": false]
                     ],
@@ -873,11 +1016,11 @@ final class AgentControlEngine {
             ],
             [
                 "name": "careyclash_control",
-                "description": "Start, stop (Admin), hot-reload, or switch proxy mode (rule/global/direct). Supports dryRun and automatic snapshot rollback.",
+                "description": "Start, stop (Admin), hot-reload, switch proxy mode (rule/global/direct), or confirm/rollback a pending 60s guarded manual config change.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
-                        "action": ["type": "string", "enum": ["start", "stop", "reload", "mode-set"]],
+                        "action": ["type": "string", "enum": ["start", "stop", "reload", "mode-set", "confirm-config", "rollback-pending"]],
                         "mode": ["type": "string", "enum": ["rule", "global", "direct"]],
                         "dryRun": ["type": "boolean", "default": false]
                     ],
@@ -893,6 +1036,20 @@ final class AgentControlEngine {
                         "action": ["type": "string", "enum": ["audit-list", "snapshot-list", "rollback-apply"]],
                         "snapshotId": ["type": "string"],
                         "limit": ["type": "integer"],
+                        "dryRun": ["type": "boolean", "default": false]
+                    ],
+                    "required": ["action"]
+                ]
+            ],
+            [
+                "name": "careyclash_warp",
+                "description": "Manage the default-OFF Cloudflare WARP emergency escape hatch (WireGuard / optional MASQUE usque). Strictly isolated from CareyAI fixed exit.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": ["type": "string", "enum": ["status", "test", "register", "enable", "disable"]],
+                        "mode": ["type": "string", "enum": ["wireguard", "masque"]],
+                        "endpoint": ["type": "string"],
                         "dryRun": ["type": "boolean", "default": false]
                     ],
                     "required": ["action"]

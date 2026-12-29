@@ -10,10 +10,11 @@ namespace CareyClash.Shared
         public static readonly Dictionary<string,string> Actions=new Dictionary<string,string>{
             {"careyclash_status","status"},
             {"careyclash_nodes","list test select-download select-relay select-ai refresh-sub"},
-            {"careyclash_routing","explain rule-list rule-add rule-remove rule-toggle"},
-            {"careyclash_diagnostics","connections recent-failures logs dns-lookup http-probe egress heal close-all-conns"},
-            {"careyclash_control","start stop reload mode-set"},
-            {"careyclash_audit","audit-list snapshot-list rollback-apply"}};
+            {"careyclash_routing","explain rule-list rule-add rule-remove rule-toggle rule-reorder"},
+            {"careyclash_diagnostics","connections recent-failures logs dns-lookup http-probe egress heal close-all-conns netwatch-snapshot ai-health full-diagnose traceroute close-conn"},
+            {"careyclash_control","start stop reload mode-set confirm-config rollback-pending"},
+            {"careyclash_audit","audit-list snapshot-list rollback-apply"},
+            {"careyclash_warp","status test register enable disable"}};
         static readonly string[] Resources={"status","routing","audit"};
         public static bool Valid(string tool,string action)
         {
@@ -24,8 +25,9 @@ namespace CareyClash.Shared
             string fields="";
             switch(name){
                 case "careyclash_nodes": fields="group node dryRun";break;
-                case "careyclash_routing": fields="host ip port process id type value target enabled note dryRun";break;
-                case "careyclash_diagnostics": fields="domain url limit dryRun";break;
+                case "careyclash_routing": fields="host ip port process id ids type value target enabled note dryRun";break;
+                case "careyclash_diagnostics": fields="domain url host id includeTraceroute limit dryRun";break;
+                case "careyclash_warp": fields="mode endpoint dryRun";break;
                 case "careyclash_control": fields="mode dryRun";break;
                 case "careyclash_audit": fields="limit snapshot dryRun";break;
             }
@@ -35,10 +37,11 @@ namespace CareyClash.Shared
         {
             var props=new Map{{"action",new {type="string",@enum=Actions[name].Split(' ')}}};
             foreach(var key in Parameters(name))
-                props[key]=new {type=key=="dryRun"||key=="enabled"?"boolean":key=="port"||key=="limit"?"integer":"string"};
+                props[key]=new {type=key=="dryRun"||key=="enabled"||key=="includeTraceroute"?"boolean":key=="port"||key=="limit"?"integer":"string"};
+            if(props.ContainsKey("ids"))props["ids"]=new{type="array",items=new{type="string"},uniqueItems=true};
             if(props.ContainsKey("type"))props["type"]=new{type="string",@enum="DOMAIN DOMAIN-SUFFIX DOMAIN-KEYWORD IP-CIDR PROCESS-NAME".Split(' ')};
             if(props.ContainsKey("target"))props["target"]=new{type="string",@enum="DIRECT CareyAI DOWNLOAD REJECT".Split(' ')};
-            if(props.ContainsKey("mode"))props["mode"]=new{type="string",@enum="rule global direct".Split(' ')};
+            if(props.ContainsKey("mode"))props["mode"]=new{type="string",@enum=(name=="careyclash_warp"?"wireguard masque":"rule global direct").Split(' ')};
             return new {name,description=Actions[name]+". Preview writes with dryRun=true. Grants managed by desktop.",
                 inputSchema=new {type="object",properties=props,required=new[]{"action"},additionalProperties=false}};
         }

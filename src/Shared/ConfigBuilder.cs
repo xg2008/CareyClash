@@ -197,6 +197,7 @@ namespace CareyClash.Shared
                 string runtimePath = AppPaths.RuntimeConfigPath;
                 string dataDir = AppPaths.DataDir.TrimEnd('\\', '/');
                 string candidatePath = runtimePath + ".candidate";
+                string corePath=candidatePath;
                 string lastGoodPath = runtimePath + ".last_good";
                 string coreExe = AppPaths.CoreExePath;
 
@@ -215,10 +216,11 @@ namespace CareyClash.Shared
 
                 try
                 {
+                    corePath=WarpConfig.ForCore(candidatePath);
                     var psi = new ProcessStartInfo
                     {
                         FileName = coreExe,
-                        Arguments = string.Format("-t -d \"{0}\" -f \"{1}\"", dataDir, candidatePath),
+                        Arguments = string.Format("-t -d \"{0}\" -f \"{1}\"", dataDir, corePath),
                         WorkingDirectory = dataDir,
                         UseShellExecute = false,
                         CreateNoWindow = true,
@@ -274,6 +276,7 @@ namespace CareyClash.Shared
                     throw new Exception("新订阅/配置预检未通过（已自动保留上一份可用配置，未影响当前稳连）：" + ex.Message, ex);
                 }
 
+                finally { WarpConfig.Release(corePath,candidatePath); }
                 if (!timedOut && exitCode == 0)
                 {
                     PromoteCandidateToTarget(candidatePath, runtimePath);
@@ -290,7 +293,7 @@ namespace CareyClash.Shared
                 string concise = timedOut
                     ? "内核预检超时（>6秒）" + (string.IsNullOrWhiteSpace(rawOut) ? "" : "；" + ExtractConciseMihomoError(rawOut, exitCode))
                     : ExtractConciseMihomoError(rawOut, exitCode);
-                throw new Exception("新订阅/配置预检未通过（已自动保留上一份可用配置，未影响当前稳连）：" + concise);
+                throw new Exception("新订阅/配置预检未通过（已自动保留上一份可用配置，未影响当前稳连）：" + AgentJson.Safe(concise));
             }
         }
 
@@ -421,13 +424,16 @@ namespace CareyClash.Shared
                 string raw = string.Join("\n", settings.CustomSingleNodes.ToArray());
                 return BuildRuntimeConfig(raw, settings);
             }
+            if(settings.WarpEmergencyEnabled)throw new InvalidOperationException("请先配置固定出口");
             var bootstrap = new StringBuilder(BuildHeaderYaml(settings));
-            bootstrap.Append("proxies: []\nproxy-groups:\n  - name: CareyProxy\n    type: select\n    proxies:\n      - REJECT\nrules:\n");
+            bootstrap.Append("proxies: []\nproxy-groups:\n  - name: CareyProxy\n    type: select\n    proxies:\n      - REJECT\n");
+            bootstrap.Append("  - name: CareyAI\n    type: select\n    proxies:\n      - REJECT\nrules:\n");
             AppendDirectRules(bootstrap);
+            AppendCustomRules(bootstrap,settings,"CareyProxy","CareyAI");
             AppendAgentRules(bootstrap,settings,"CareyProxy");
             string minimal = bootstrap.ToString() +
                 "  - MATCH,REJECT\n";
-            File.WriteAllText(AppPaths.RuntimeConfigPath, minimal, Encoding.UTF8);
+            WriteAndValidateRuntimeConfig(minimal);
             settings.RuntimeConfigPath = AppPaths.RuntimeConfigPath;
             settings.PrimaryGroupName = "CareyProxy";
             return 0;
@@ -492,13 +498,35 @@ namespace CareyClash.Shared
             if (!string.IsNullOrWhiteSpace(settings.GoogleLandingSubUrl) && landingNames.Count == 0)
                 throw new InvalidOperationException("固定出口订阅不可用，已停止更新，未切换至下载节点。");
 
+            bool warp=settings.WarpEmergencyEnabled;
+            if(warp){
+                if(settings.Mode!="rule")throw new InvalidOperationException("WARP 仅支持规则模式");
+                primaryGroup="CareyProxy";
+            }
+            foreach (string line in yamlProxies)
+                if(line.Contains(WarpConfig.Name)||line.Contains(WarpConfig.Marker)||
+                   (warp && Regex.IsMatch(line,@"(?i)dialer-proxy")))
+                    throw new InvalidDataException("保留出站不能作为节点或中转");
+            foreach (string line in landingBlocks)
+                if(line.Contains(WarpConfig.Name)||line.Contains(WarpConfig.Marker)||
+                    (warp&&Regex.IsMatch(line,@"(?i)dialer-proxy\s*:\s*['""]?(CareyProxy|CareyAutoFailover|GLOBAL)")))
+                    throw new InvalidDataException("固定出口中转冲突");
             string dnsGroup = relay.Count == 0 ? "" : automatic ? "CareyRelay" : "CareyAutoFailover";
             var sb = new StringBuilder(BuildHeaderYaml(settings, dnsGroup));
             sb.AppendLine("proxies:");
             foreach (string p in yamlProxies) sb.AppendLine(p);
             foreach (string p in landingBlocks) sb.AppendLine(p);
+            if(warp){
+                if(!WarpConfig.ValidEndpoint(settings.WarpEndpoint))throw new InvalidDataException();
+                sb.AppendLine(settings.WarpMode=="masque"?WarpConfig.Outbound(settings,null):WarpConfig.Marker+" "+settings.WarpEndpoint);
+            }
             sb.AppendLine("proxy-groups:");
-            AppendCareyRelayGroup(sb, relay, automatic);
+            if(automatic)AppendCareyRelayGroup(sb,relay,true);
+            if(!automatic||warp){
+                var failover=new List<string>(relay);
+                if(warp)failover.Add(WarpConfig.Name);
+                AppendCareyRelayGroup(sb,failover,false);
+            }
             AppendAiProxyGroup(sb, settings, landingNames, nodes);
 
             // The provider's selector may contain DIRECT, nested auto groups or out-of-region nodes.
@@ -508,6 +536,7 @@ namespace CareyClash.Shared
             sb.AppendLine("  - name: " + YamlQuote(primaryGroup));
             sb.AppendLine("    type: select");
             sb.AppendLine("    proxies:");
+            if(warp)sb.AppendLine("      - "+YamlQuote(WarpConfig.Name));
             foreach (string n in downloads) sb.AppendLine("      - " + YamlQuote(n));
             if (downloads.Count == 0) sb.AppendLine("      - REJECT");
 
@@ -769,22 +798,14 @@ namespace CareyClash.Shared
         private static void AppendInjectedRules(StringBuilder sb, AppSettings settings, string primaryGroup, string aiGroup)
         {
             AppendDirectRules(sb);
-            AppendAgentRules(sb, settings, primaryGroup);
+            if(settings.WarpEmergencyEnabled)
+                foreach(string host in new[]{"claude.ai","anthropic.com","openai.com","chatgpt.com","gemini.google.com","aistudio.google.com"})
+                    sb.AppendLine("  - DOMAIN-SUFFIX,"+host+",CareyAI");
             // 0. Block QUIC UDP 443 to prevent airport UDP blackhole
             if (settings.BlockQuic) sb.AppendLine("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
 
-            // 1. User's explicit custom rules always take highest priority
-            if (settings.CustomRules != null)
-            {
-                foreach (string r in settings.CustomRules)
-                {
-                    string rule = (r ?? "").Trim();
-                    if (string.IsNullOrEmpty(rule) || rule.StartsWith("#")) continue;
-                    string resolved = rule.Replace("{PROXY}", primaryGroup).Replace("{AI}", aiGroup);
-                    sb.AppendLine("  - " + resolved);
-                }
-            }
-
+            AppendCustomRules(sb,settings,primaryGroup,aiGroup);
+            AppendAgentRules(sb, settings, primaryGroup);
             sb.AppendLine("  - DOMAIN,speed.cloudflare.com," + primaryGroup); // Download IP diagnostic
             // 2. Module: Privacy & Telemetry Block (Shadowrocket Module #5)
             if (settings.ModulePrivacyBlock)
@@ -861,6 +882,21 @@ namespace CareyClash.Shared
             AppendInjectedRules(rules, settings, settings.PrimaryGroupName, settings.AiGroupName);
             if (settings.ModuleCnDirect) rules.AppendLine("  - GEOIP,CN,DIRECT");
             return rules.AppendLine("  - MATCH,CareyAI").ToString();
+        }
+
+        private static void AppendCustomRules(StringBuilder sb,AppSettings settings,string primaryGroup,string aiGroup)
+        {
+            // 1. User's explicit custom rules always take highest priority
+            if (settings.CustomRules != null)
+            {
+                foreach (string r in settings.CustomRules)
+                {
+                    string rule = (r ?? "").Trim();
+                    if (string.IsNullOrEmpty(rule) || rule.StartsWith("#")) continue;
+                    string resolved = rule.Replace("{PROXY}", primaryGroup).Replace("{AI}", aiGroup);
+                    sb.AppendLine("  - " + resolved);
+                }
+            }
         }
 
         private static void AppendAgentRules(StringBuilder sb, AppSettings settings, string group)

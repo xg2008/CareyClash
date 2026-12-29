@@ -84,20 +84,28 @@ namespace CareyClash.Service
         }
         void ReloadFile(AppSettings s)
         {
-            LoopbackHttp("PUT",s.ControllerPort,"/configs?force=true",AgentJson.Encode(new {path=AppPaths.RuntimeConfigPath}),s.ControllerSecret,3500);
+            string path=WarpConfig.ForCore(AppPaths.RuntimeConfigPath);
+            try{LoopbackHttp("PUT",s.ControllerPort,"/configs?force=true",AgentJson.Encode(new {path}),s.ControllerSecret,3500);}
+            finally{WarpConfig.Release(path,AppPaths.RuntimeConfigPath);}
         }
         void Restore(Backup b,bool recovery)
         {
             var s=SettingsStore.Load();
             var old=b.settings;
             s.Mode=old.Mode;s.CustomAgentRules=b.customAgentRules;
+            if(b.action=="manual_apply"||b.action=="rollback-apply")CopyPolicy(old,s);
+            if(b.action.StartsWith("warp_")||b.action=="rollback-apply"){
+                s.WarpEmergencyEnabled=old.WarpEmergencyEnabled;s.WarpMode=old.WarpMode;
+                s.WarpEndpoint=old.WarpEndpoint;s.PrimaryGroupName=old.PrimaryGroupName;
+                warp.Sync(s);
+            }
             s.DefaultAiNode=old.DefaultAiNode;s.AiSelectedNode=old.AiSelectedNode;
             s.DefaultDownloadNode=old.DefaultDownloadNode;s.DefaultTaiwanNode=old.DefaultTaiwanNode;s.LastSelectedNode=old.LastSelectedNode;
             if(b.action=="refresh-sub" || b.action=="rollback-apply"){
                 RestoreText(AppPaths.RawSubscriptionPath,b.raw);RestoreText(AppPaths.GoogleSubPath,b.landing);
                 s.LastUpdatedUtc=old.LastUpdatedUtc;s.PrimaryGroupName=old.PrimaryGroupName;
             }
-            if(recovery)RestoreText(AppPaths.RuntimeConfigPath,b.runtime);
+            if(recovery){RestoreText(AppPaths.RuntimeConfigPath,b.runtime);RestoreText(AppPaths.RuntimeConfigPath+".last_good",b.runtime);}
             else ConfigBuilder.RebuildFromSaved(s);
             SettingsStore.Save(s);
             _shouldRunCore=b.running;
@@ -149,25 +157,43 @@ namespace CareyClash.Service
 
         internal object AgentCall(string source,string tool,Map a)
         {
+            string op=a.Get("action");
+            if(!Mcp.Valid(tool,op))return AgentJson.Fail("invalid_action");
+            if(a.Keys.Any(k=>k!="action" && !Mcp.Parameters(tool).Contains(k)))return AgentJson.Fail("invalid_arguments");
+            if(a.ContainsKey("dryRun") && !(a["dryRun"] is bool))return AgentJson.Fail("invalid_preview");
+            bool remote=source=="remote", desktop=source=="desktop";
+            // Network reads can take seconds. Keep the write lock available for timed rollback.
+            if(tool=="careyclash_diagnostics"&&op!="close-conn"&&op!="close-all-conns"&&op!="heal"){
+                var config=SettingsStore.Load();
+                if(!desktop&&!(remote?config.AgentRemoteEnabled:config.AgentLocalEnabled))return AgentJson.Fail("agent_disabled");
+                try{return AgentRead(config,op,a);}catch{return AgentJson.Fail("diagnostic_failed");}
+            }
             lock(agentGate)
             {
-                string op=a.Get("action");
-                if(!Mcp.Valid(tool,op))return AgentJson.Fail("invalid_action");
-                if(a.Keys.Any(k=>k!="action" && !Mcp.Parameters(tool).Contains(k)))return AgentJson.Fail("invalid_arguments");
-                bool remote=source=="remote", desktop=source=="desktop";
                 var s=SettingsStore.Load();
                 if(!desktop && !(remote?s.AgentRemoteEnabled:s.AgentLocalEnabled))return AgentJson.Fail("agent_disabled");
-                bool read="status list rule-list explain connections recent-failures logs dns-lookup http-probe egress audit-list snapshot-list".Split(' ').Contains(op);
+                bool read=tool=="careyclash_warp"&&op=="test"||"status list rule-list explain audit-list snapshot-list".Split(' ').Contains(op);
                 if(!read && !desktop){
                     if(s.Expired(remote))return AgentJson.Fail("lease_expired");
                     string p=s.Permission(remote);
                     if(p=="read_only" || (p!="admin" && (op=="stop" || op=="refresh-sub")))return AgentJson.Fail("permission_denied");
                 }
-                if(a.ContainsKey("dryRun") && !(a["dryRun"] is bool))return AgentJson.Fail("invalid_preview");
                 bool dry=a.ContainsKey("dryRun") && (bool)a["dryRun"];
                 string id=null;
                 try{
+                    if(op=="confirm-config"||op=="rollback-pending")
+                        return FinishPending(source,op=="confirm-config"?"manual_confirm":"manual_rollback",dry);
+                    if(!read&&pendingId!=null)return AgentJson.Fail("confirmation_pending");
+                    if(tool=="careyclash_warp")return WarpCall(s,op,a,source,dry);
                     if(read)return AgentRead(s,op,a);
+                    if(op=="close-conn"){
+                        if(!ValidConnection(a.Get("id")))return AgentJson.Fail("invalid_connection");
+                        if(!dry){
+                            LoopbackHttp("DELETE",s.ControllerPort,"/connections/"+a.Get("id"),null,s.ControllerSecret,2500);
+                            Audit(source,op,null,"ok");
+                        }
+                        return new{ok=true,dryRun=dry,wouldReload=false,diffSummary="close-conn"};
+                    }
                     if(_stopping)return AgentJson.Fail("stopping");
                     if(!desktop && op=="select-ai" && _aiIpDriftDetected)return AgentJson.Fail("ai_node_locked");
                     if(!desktop && !s.AgentAllowAiNodeChange && (op=="select-ai" || op=="refresh-sub"))return AgentJson.Fail("ai_node_locked");
@@ -192,7 +218,16 @@ namespace CareyClash.Service
                             (target.activeAi!="" && target.activeAi!=Current(s,s.AiGroupName))))return AgentJson.Fail("ai_node_locked");
                     }
                     var rule=s.CustomAgentRules.Find(r=>r.id==a.Get("id"));
-                    if(op.StartsWith("rule-")){
+                    List<CustomAgentRule> reordered=null;
+                    if(op=="rule-reorder"){
+                        var seq=a.ContainsKey("ids")?a["ids"] as System.Collections.IEnumerable:null;
+                        if(seq==null||a["ids"] is string)return AgentJson.Fail("invalid_order");
+                        var ids=seq.Cast<object>().Select(x=>x as string).ToList();
+                        if(ids.Count!=s.CustomAgentRules.Count||ids.Distinct().Count()!=ids.Count||
+                            ids.Any(x=>x==null||!s.CustomAgentRules.Any(r=>r.id==x)))return AgentJson.Fail("invalid_order");
+                        reordered=ids.Select(x=>s.CustomAgentRules.Single(r=>r.id==x)).ToList();
+                    }
+                    else if(op.StartsWith("rule-")){
                         if(a.ContainsKey("enabled") && !(a["enabled"] is bool))return AgentJson.Fail("invalid_rule");
                         if(op=="rule-add"){
                             rule=new CustomAgentRule{matchType=a.Get("type"),value=a.Get("value"),target=a.Get("target"),
@@ -229,6 +264,7 @@ namespace CareyClash.Service
                             if(op=="select-ai")_activeAiNode=node;
                             break;
                         default:
+                            if(reordered!=null)s.CustomAgentRules=reordered;
                             if(op=="rule-add")s.CustomAgentRules.Insert(0,rule);
                             if(op=="rule-remove")s.CustomAgentRules.Remove(rule);
                             if(op=="rule-toggle")rule.enabled=a.ContainsKey("enabled")?(bool)a["enabled"]:!rule.enabled;

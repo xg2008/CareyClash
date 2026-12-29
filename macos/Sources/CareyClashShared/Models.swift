@@ -1,7 +1,7 @@
 import Foundation
 
 public struct AppSettings: Codable, Equatable {
-    public static let appVersion = "1.05"
+    public static let appVersion = "1.06"
     public static let editionTag = "公开版"
     public static let isPrivateEdition = false
     public static let defaultBuiltInSubUrl = ""
@@ -93,6 +93,11 @@ public struct AppSettings: Codable, Equatable {
     public var showCitySkyline: Bool = true
     public var customAgentRules: [CustomAgentRule] = []
 
+    // v1.06 Cloudflare WARP Emergency Escape Hatch (default OFF, NEVER touches CareyAI!)
+    public var warpEmergencyEnabled: Bool = false
+    public var warpMode: String = "wireguard" // "wireguard" | "masque"
+    public var warpEndpoint: String = "engage.cloudflareclient.com:2408"
+
     public init() {}
 
     // Support decoding BOTH Windows PascalCase (.careybackup cross-platform import!) and camelCase JSON
@@ -158,6 +163,9 @@ public struct AppSettings: Codable, Equatable {
         case agentAutoRollbackSec = "AgentAutoRollbackSec"
         case showCitySkyline = "ShowCitySkyline"
         case customAgentRules = "CustomAgentRules"
+        case warpEmergencyEnabled = "WarpEmergencyEnabled"
+        case warpMode = "WarpMode"
+        case warpEndpoint = "WarpEndpoint"
     }
 
     public init(from decoder: Decoder) throws {
@@ -227,6 +235,11 @@ public struct AppSettings: Codable, Equatable {
         if agentAutoRollbackSec < 5 || agentAutoRollbackSec > 60 { agentAutoRollbackSec = 10 }
         showCitySkyline = (try? c.decodeIfPresent(Bool.self, forKey: .showCitySkyline)) ?? d.showCitySkyline
         customAgentRules = (try? c.decodeIfPresent([CustomAgentRule].self, forKey: .customAgentRules)) ?? []
+        warpEmergencyEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .warpEmergencyEnabled)) ?? d.warpEmergencyEnabled
+        warpMode = (try? c.decodeIfPresent(String.self, forKey: .warpMode)) ?? d.warpMode
+        if warpMode != "wireguard" && warpMode != "masque" { warpMode = "wireguard" }
+        warpEndpoint = (try? c.decodeIfPresent(String.self, forKey: .warpEndpoint)) ?? d.warpEndpoint
+        if warpEndpoint.isEmpty { warpEndpoint = d.warpEndpoint }
 
         defaultAiNode = (try? c.decode(String.self, forKey: .defaultAiNode)) ?? ""
         defaultDownloadNode = (try? c.decode(String.self, forKey: .defaultDownloadNode)) ?? ""
@@ -328,6 +341,13 @@ public struct DaemonStatus: Codable, Equatable {
     public var killSwitchActive: Bool = false
     public var lastTakeoverReason: String = ""
     public var takeoverCount: Int = 0
+
+    // v1.06 Guarded Config Confirmation, WARP Escape & NetWatch Anomalies
+    public var pendingConfirm: PendingConfigConfirm?
+    public var warpEnabled: Bool = false
+    public var warpMode: String = "wireguard"
+    public var warpRegistered: Bool = false
+    public var netwatchAnomalyCount: Int = 0
 
     public init() {}
 }
@@ -569,6 +589,20 @@ public enum AppPaths {
 
     public static var coreBinPath: String {
         (coreDir as NSString).appendingPathComponent("mihomo")
+    }
+
+    public static var usqueBinPath: String {
+        (coreDir as NSString).appendingPathComponent("usque")
+    }
+
+    public static var warpCredentialsPath: String {
+        if ProcessInfo.processInfo.environment["CAREYCLASH_DATA_DIR"]?.isEmpty == false {
+            return (dataDir as NSString).appendingPathComponent(".warp_credentials.json")
+        }
+        if geteuid() == 0 {
+            return "/var/db/careyclash/warp_credentials.json"
+        }
+        return (dataDir as NSString).appendingPathComponent(".warp_credentials.json")
     }
 
     public static var daemonBinPath: String {

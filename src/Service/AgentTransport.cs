@@ -68,17 +68,17 @@ namespace CareyClash.Service
                 string text;
                 using(var reader=new StreamReader(req.InputStream,Encoding.UTF8))text=reader.ReadToEnd();
                 object result;
-                lock(agentGate){
-                    if(rpc && !SettingsStore.Load().AgentLocalEnabled){
-                        WriteJson(ctx.Response,200,AgentJson.Encode(AgentJson.Fail("agent_disabled")));return true;
-                    }
-                    if(!Authorized(req.Headers["Authorization"],rpc?"local":"desktop")){
-                        WriteJson(ctx.Response,401,"{}");return true;
-                    }
-                    var body=text==""?new Map():AgentJson.Parse(text);
-                    ctx.Response.Headers["Cache-Control"]="no-store";
-                    if(rpc)result=AgentCall("local",body.Get("tool"),body.Child("arguments"));
-                    else if(path=="/prepare_upgrade")result=PrepareUpgrade();
+                if(rpc && !SettingsStore.Load().AgentLocalEnabled){
+                    WriteJson(ctx.Response,200,AgentJson.Encode(AgentJson.Fail("agent_disabled")));return true;
+                }
+                if(!Authorized(req.Headers["Authorization"],rpc?"local":"desktop")){
+                    WriteJson(ctx.Response,401,"{}");return true;
+                }
+                var body=text==""?new Map():AgentJson.Parse(text);
+                ctx.Response.Headers["Cache-Control"]="no-store";
+                if(rpc)result=AgentCall("local",body.Get("tool"),body.Child("arguments"));
+                else lock(agentGate){
+                    if(path=="/prepare_upgrade")result=PrepareUpgrade();
                     else if(path=="/agent/audit")result=AgentCall("desktop","careyclash_audit",body);
                     else if(path=="/agent/lease"){
                         var s=SettingsStore.Load();
@@ -156,19 +156,35 @@ namespace CareyClash.Service
             return host.Equals(IPAddress.Loopback)?peer.Equals(IPAddress.Loopback):
                 IsTailscaleIpv4(host) && host.ToString()==verified && IsTailscaleIpv4(peer);
         }
+        [System.Runtime.InteropServices.DllImport("kernel32.dll",SetLastError=true)]
+        static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+        internal static void PreventInheritance(Socket socket)
+        {
+            // Framework Process.Start with redirected logs inherits Windows handles.
+            // A preserved core must not keep the previous daemon's listening port open.
+            if(!SetHandleInformation(socket.Handle,1,0))throw new System.ComponentModel.Win32Exception();
+        }
         void BindRemote(IPAddress host)
         {
             if(!Allowed(host,host,FindTailscaleIpv4()))throw new ArgumentException();
             var server=new TcpListener(host,RemotePort);
+            PreventInheritance(server.Server);
             server.ExclusiveAddressUse=true;server.Start(16);
             remoteSockets.Add(server);
             var thread=new Thread(delegate(){
                 while(!_stopping){
                     TcpClient client;
                     try{client=server.AcceptTcpClient();}catch{break;}
+                    try{PreventInheritance(client.Client);}catch{client.Close();continue;}
                     if(!slots.WaitOne(0)){client.Close();continue;}
                     ThreadPool.QueueUserWorkItem(delegate(object state){
-                        using(var c=(TcpClient)state)try{Serve(c);}catch{}finally{slots.Release();}
+                        using(var c=(TcpClient)state)try{
+                            Serve(c);
+                            // Let clients that received Content-Length close first. This avoids
+                            // retaining the exclusive listener port in TIME_WAIT across upgrades.
+                            c.ReceiveTimeout=400;
+                            c.GetStream().ReadByte();
+                        }catch{}finally{slots.Release();}
                     },client);
                 }
             }){IsBackground=true};
@@ -218,11 +234,11 @@ namespace CareyClash.Service
             for(int i=0;i<length;){
                 int n=stream.Read(body,i,length-i);if(n==0||clock.ElapsedMilliseconds>12000)return;i+=n;
             }
+            string json=Encoding.UTF8.GetString(body),session=h.Get("Mcp-Session-Id");
             lock(agentGate){
                 var s=SettingsStore.Load();
                 if(_stopping||!s.AgentRemoteEnabled||!Authorized(h.Get("Authorization"),"remote")){Reply(stream,401,"{}");return;}
                 if(health){Reply(stream,200,AgentJson.Encode(new{ok=true,version=AppSettings.AppVersion,transport="streamable-http",permission=s.Permission(true),leaseExpiresAt=AgentJson.Safe(s.AgentRemoteLeaseExpiresAt)}));return;}
-                string json=Encoding.UTF8.GetString(body),session=h.Get("Mcp-Session-Id");
                 Map msg;
                 try{msg=AgentJson.Parse(json);}catch{Reply(stream,400,Mcp.Dispatch(json,null));return;}
                 if(msg==null){Reply(stream,400,"{}");return;}
@@ -237,9 +253,9 @@ namespace CareyClash.Service
                 }
                 else if(!sessions.ContainsKey(session) || sessions[session]<DateTime.UtcNow){Reply(stream,404,"{}");return;}
                 sessions[session]=DateTime.UtcNow.AddMinutes(60);
-                string reply=Mcp.Dispatch(json,(name,args)=>AgentCall("remote",name,args));
-                Reply(stream,reply==null?202:200,reply??"",session);
             }
+            string reply=Mcp.Dispatch(json,(name,args)=>AgentCall("remote",name,args));
+            Reply(stream,reply==null?202:200,reply??"",session);
         }
     }
 }

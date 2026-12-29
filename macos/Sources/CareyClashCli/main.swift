@@ -1,7 +1,7 @@
 import Foundation
 import CareyClashShared
 
-// MARK: - careyclash-cli & stdio MCP Server (v1.05)
+// MARK: - careyclash-cli & stdio MCP Server (v1.06)
 
 struct CliApp {
     static func run(_ args: [String]) -> Int32 {
@@ -39,6 +39,10 @@ struct CliApp {
             return runAudit(Array(cmdArgs.dropFirst()))
         case "rollback":
             return runRollback(Array(cmdArgs.dropFirst()))
+        case "mobile":
+            return runMobile(Array(cmdArgs.dropFirst()))
+        case "warp":
+            return runWarp(Array(cmdArgs.dropFirst()))
         default:
             printJsonError(code: "invalid_argument", message: "Unknown command: \(sub)")
             return 2
@@ -77,10 +81,14 @@ struct CliApp {
         case "add": mapped = "rule-add"
         case "remove": mapped = "rule-remove"
         case "toggle": mapped = "rule-toggle"
+        case "reorder": mapped = "rule-reorder"
         default: mapped = action
         }
         var payload: [String: Any] = ["action": mapped, "dryRun": args.contains("--dry-run")]
         if let id = flagValue(args, "--id") { payload["id"] = id }
+        if let idsStr = flagValue(args, "--ids") {
+            payload["ids"] = idsStr.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        }
         if let t = flagValue(args, "--type") { payload["matchType"] = t }
         if let v = flagValue(args, "--value") { payload["value"] = v }
         if let tgt = flagValue(args, "--target") { payload["target"] = tgt }
@@ -95,11 +103,17 @@ struct CliApp {
         switch raw {
         case "dns": mapped = "dns-lookup"
         case "close-all": mapped = "close-all-conns"
+        case "netwatch": mapped = "netwatch-snapshot"
+        case "ai-check", "ai-health": mapped = "ai-health"
+        case "diagnose", "full-diagnose": mapped = "full-diagnose"
         default: mapped = raw
         }
         var payload: [String: Any] = ["action": mapped, "dryRun": args.contains("--dry-run")]
         if let d = flagValue(args, "--domain") { payload["domain"] = d }
         if let u = flagValue(args, "--url") { payload["url"] = u }
+        if let h = flagValue(args, "--host") { payload["host"] = h }
+        if let cid = flagValue(args, "--id") { payload["id"] = cid }
+        if args.contains("--traceroute") { payload["includeTraceroute"] = true }
         if let l = flagValue(args, "--limit"), let li = Int(l) { payload["limit"] = li }
         return callDaemonTool(tool: "careyclash_diagnostics", arguments: payload)
     }
@@ -130,15 +144,55 @@ struct CliApp {
         return callDaemonTool(tool: "careyclash_audit", arguments: payload)
     }
 
+    private static func runMobile(_ args: [String]) -> Int32 {
+        let action = args.first?.lowercased() ?? "export"
+        guard action == "export" else {
+            printJsonError(code: "invalid_argument", message: "Usage: careyclash-cli mobile export --format shadowrocket|stash [--out <path>]")
+            return 2
+        }
+        let format = (flagValue(args, "--format") ?? "shadowrocket").lowercased()
+        guard format == "shadowrocket" || format == "stash" else {
+            printJsonError(code: "invalid_argument", message: "format 仅支持 shadowrocket 或 stash")
+            return 2
+        }
+        let settings = SettingsStore.load()
+        let exported = MobileSyncExporter.export(settings: settings, format: format)
+        if let outPath = flagValue(args, "--out") {
+            do {
+                try exported.content.write(toFile: outPath, atomically: true, encoding: .utf8)
+                printJson(["ok": true, "format": format, "filename": exported.filename, "path": outPath, "bytes": exported.content.utf8.count])
+                return 0
+            } catch {
+                printJsonError(code: "write_failed", message: error.localizedDescription)
+                return 1
+            }
+        }
+        if args.contains("--json") {
+            printJson(["ok": true, "format": format, "filename": exported.filename, "content": exported.content])
+        } else {
+            print(exported.content)
+        }
+        return 0
+    }
+
+    private static func runWarp(_ args: [String]) -> Int32 {
+        let action = args.first?.lowercased() ?? "status"
+        var payload: [String: Any] = ["action": action, "dryRun": args.contains("--dry-run")]
+        if let m = flagValue(args, "--mode") { payload["mode"] = m }
+        if let ep = flagValue(args, "--endpoint") { payload["endpoint"] = ep }
+        return callDaemonTool(tool: "careyclash_warp", arguments: payload)
+    }
+
     private static func runSchema(_ args: [String]) -> Int32 {
         let filter = args.first(where: { !$0.hasPrefix("--") })
         let allTools: [[String: Any]] = [
             ["name": "careyclash_status", "actions": ["status"]],
             ["name": "careyclash_nodes", "actions": ["list", "test", "select-download", "select-relay", "select-ai", "refresh-sub"]],
-            ["name": "careyclash_routing", "actions": ["explain", "rule-list", "rule-add", "rule-remove", "rule-toggle"]],
-            ["name": "careyclash_diagnostics", "actions": ["connections", "recent-failures", "logs", "dns-lookup", "http-probe", "egress", "heal", "close-all-conns"]],
-            ["name": "careyclash_control", "actions": ["start", "stop", "reload", "mode-set"]],
-            ["name": "careyclash_audit", "actions": ["audit-list", "snapshot-list", "rollback-apply"]]
+            ["name": "careyclash_routing", "actions": ["explain", "rule-list", "rule-add", "rule-remove", "rule-toggle", "rule-reorder"]],
+            ["name": "careyclash_diagnostics", "actions": ["connections", "recent-failures", "logs", "dns-lookup", "http-probe", "egress", "heal", "close-all-conns", "netwatch-snapshot", "ai-health", "full-diagnose", "traceroute", "close-conn"]],
+            ["name": "careyclash_control", "actions": ["start", "stop", "reload", "mode-set", "confirm-config", "rollback-pending"]],
+            ["name": "careyclash_audit", "actions": ["audit-list", "snapshot-list", "rollback-apply"]],
+            ["name": "careyclash_warp", "actions": ["status", "test", "register", "enable", "disable"]]
         ]
         let selected = filter == nil ? allTools : allTools.filter { ($0["name"] as? String ?? "").contains(filter!) }
         printJson(["ok": true, "version": AppSettings.appVersion, "tools": selected])
@@ -347,9 +401,11 @@ struct CliApp {
           careyclash-cli status --json
           careyclash-cli nodes list|test|select-download|select-relay|select-ai|refresh-sub [--group <g>] [--node <n>] [--dry-run] --json
           careyclash-cli route explain --host <h> [--ip <i>] [--port <p>] [--process <proc>] --json
-          careyclash-cli rule list|add|remove|toggle [--id <id>] [--type <t>] [--value <v>] [--target <tgt>] [--enabled <true|false>] [--dry-run] --json
-          careyclash-cli diag connections|recent-failures|logs|dns|http-probe|egress|heal|close-all [--domain <d>] [--url <u>] [--limit <n>] [--dry-run] --json
-          careyclash-cli control start|stop|reload|mode-set [--mode <rule|global|direct>] [--dry-run] --json
+          careyclash-cli rule list|add|remove|toggle|reorder [--id <id>] [--ids <a,b,c>] [--type <t>] [--value <v>] [--target <tgt>] [--enabled <true|false>] [--dry-run] --json
+          careyclash-cli diag netwatch|ai-check|diagnose|traceroute|close-conn|connections|recent-failures|logs|dns|http-probe|egress|heal|close-all [--host <h>] [--domain <d>] [--url <u>] [--id <cid>] [--traceroute] [--limit <n>] [--dry-run] --json
+          careyclash-cli control start|stop|reload|mode-set|confirm-config|rollback-pending [--mode <rule|global|direct>] [--dry-run] --json
+          careyclash-cli mobile export --format shadowrocket|stash [--out <path>] [--json]
+          careyclash-cli warp status|register|enable|disable|test [--mode wireguard|masque] [--endpoint <host:port>] [--dry-run] --json
           careyclash-cli audit list [--limit <n>] --json
           careyclash-cli rollback list|apply [--snapshot <id>] [--dry-run] --json
           careyclash-cli mcp

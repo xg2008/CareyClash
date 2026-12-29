@@ -40,10 +40,12 @@ namespace CareyClash.Cli
         static int Skill(string[] a)
         {
             string snippet=AgentJson.Snippet(System.Reflection.Assembly.GetExecutingAssembly().Location);
-            string skill="---\nname: careyclash\ndescription: Inspect CareyClash status, explain routes and safely manage nodes via MCP.\n---\n"+
-                "Read careyclash://status and careyclash://routing first. Use careyclash_routing explain with host. "+
-                "Preview every write with dryRun=true, confirm the diff and save snapshotId for careyclash_audit rollback-apply. "+
-                "Stop on expired leases or locked exits. Never request credentials or modify desktop grants.\n\n"+snippet+"\n";
+            string skill;
+            using(var resource=typeof(Program).Assembly.GetManifestResourceStream("careyclash.skill")){
+                if(resource==null)skill="CareyClash "+AppSettings.AppVersion+"\n"+String.Join("\n",Mcp.Actions.Select(x=>x.Key+"  "+x.Value));
+                else using(var reader=new StreamReader(resource))skill=reader.ReadToEnd();
+            }
+            skill+="\n\n"+snippet+"\n";
             if(a.Length==2 && a[1]=="print"){Console.Write(skill);return 0;}
             int i=a.Length<3?-1:Array.IndexOf("codex claude cursor antigravity t3 generic".Split(' '),a[2]);
             if(i<0||a[1]!="install"||a.Length>4||(a.Length==4&&a[3]!="--dry-run"))return Print(AgentJson.Fail("invalid_arguments"));
@@ -84,10 +86,20 @@ namespace CareyClash.Cli
                 var args=new Map{{"action",action}};
                 for(int i=start;i<a.Length;i++){
                     if(a[i]=="--json")continue;
+                    if(a[i]=="--include-traceroute"){args.Add("includeTraceroute",true);continue;}
                     if(a[i]=="--dry-run"){args.Add("dryRun",true);continue;}
                     string k=a[i].Substring(2);
-                    if(!a[i].StartsWith("--")||!"node group host ip process port type value target note enabled id domain url limit mode snapshot".Split(' ').Contains(k)||a[i+1].StartsWith("--"))throw new ArgumentException();
-                    string v=a[++i];args.Add(k,k=="enabled"?(object)bool.Parse(v):k=="port"||k=="limit"?(object)int.Parse(v):v);
+                    if(!a[i].StartsWith("--")||!"node group host ip process port type value target note enabled id domain url limit mode snapshot format out ids endpoint".Split(' ').Contains(k)||a[i+1].StartsWith("--"))throw new ArgumentException();
+                    string v=a[++i];args.Add(k,k=="ids"?(object)v.Split(','):k=="enabled"?(object)bool.Parse(v):k=="port"||k=="limit"?(object)int.Parse(v):v);
+                }
+                if(cmd=="mobile"&&action=="export"){
+                    string format=args.Get("format");
+                    string profile=MobileSyncExporter.Export(SettingsStore.Load(),format);
+                    string dest=args.Get("out");
+                    if(dest=="")return Print(new{ok=true,format,content=profile});
+                    using(var f=new FileStream(dest,FileMode.CreateNew,FileAccess.Write))
+                    using(var writer=new StreamWriter(f,new UTF8Encoding(false)))writer.Write(profile);
+                    return Print(new{ok=true,format,filename=MobileSyncExporter.Filename(format)});
                 }
                 return Print(Invoke("careyclash_"+tool,args));
             }catch{return Print(AgentJson.Fail("invalid_arguments"));}

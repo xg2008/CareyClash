@@ -80,6 +80,10 @@ struct SettingsView: View {
                         vm.activeSheet = .backupRestore
                     }
 
+                    actionRow(icon: "📱", color: CCTheme.iosBlue, title: "扫码同步到 iPhone（小火箭 / Stash）", rightText: "生成二维码 ›", rightColor: CCTheme.iosBlue, divider: true) {
+                        vm.activeSheet = .mobileQr
+                    }
+
                     toggleRow(icon: "🔄", color: CCTheme.amber, title: "自动更新（检查 GitHub 新版本）", divider: true, isOn: Binding(
                         get: { vm.settings.autoUpdateEnabled },
                         set: { v in
@@ -187,10 +191,21 @@ struct SettingsView: View {
                             if v { vm.client.disableMacSystemProxy() }
                         }
                     ))
-                    toggleRow(icon: "⚡", color: Color(red: 255/255, green: 149/255, blue: 0/255), title: "休眠自愈（波动弹窗问询·不擅自切换）", divider: true, isOn: Binding(
+                    toggleRow(icon: "⚡", color: Color(red: 255/255, green: 149/255, blue: 0/255), title: "休眠自愈（后台静默避险·零弹窗）", divider: true, isOn: Binding(
                         get: { vm.settings.autoHealEnabled },
                         set: { v in vm.settings.autoHealEnabled = v; vm.saveSettings() }
                     ))
+                    actionRow(
+                        icon: "🆘",
+                        color: CCTheme.amber,
+                        title: "WARP 应急逃生（默认关 · 隔离 CareyAI）",
+                        rightText: vm.settings.warpEmergencyEnabled ? "已开启 ›" : "未开启 ›",
+                        rightColor: vm.settings.warpEmergencyEnabled ? CCTheme.amber : theme.textSub,
+                        divider: true
+                    ) {
+                        vm.refreshWarpStatusAsync()
+                        vm.activeSheet = .warpEscape
+                    }
                     toggleRow(icon: "👑", color: CCTheme.amber, title: "主权最高优先级防抢占（断开即放行）", divider: true, isOn: Binding(
                         get: { vm.settings.sovereigntyGuardEnabled },
                         set: { v in vm.settings.sovereigntyGuardEnabled = v; vm.saveSettings() }

@@ -16,6 +16,8 @@ enum ActiveSheet: Identifiable, Equatable {
     case backupRestore
     case disclaimer
     case agentControl
+    case mobileQr
+    case warpEscape
 
     var id: String {
         switch self {
@@ -31,6 +33,8 @@ enum ActiveSheet: Identifiable, Equatable {
         case .backupRestore: return "backupRestore"
         case .disclaimer: return "disclaimer"
         case .agentControl: return "agentControl"
+        case .mobileQr: return "mobileQr"
+        case .warpEscape: return "warpEscape"
         }
     }
 }
@@ -73,6 +77,21 @@ final class AppViewModel: ObservableObject {
     @Published var agentMeta: [String: Any] = [:]
     @Published var agentAuditEntries: [AgentAuditEntry] = []
     @Published var agentSnapshots: [AgentSnapshot] = []
+
+    // v1.06 NetWatch / Mobile QR / Guarded Confirm / WARP State
+    @Published var auditSubTab: Int = 0 // 0=Claude Audit, 1=NetWatch
+    @Published var netWatchSnapshot = NetWatchSnapshot()
+    @Published var aiHealthResults: [AiPlatformProbeResult] = []
+    @Published var fullDiagnoseReport: FullDiagnoseReport? = nil
+    @Published var tracerouteHops: [TracerouteHop] = []
+    @Published var isCheckingAiHealth: Bool = false
+    @Published var isRunningDiagnose: Bool = false
+    @Published var isRunningTraceroute: Bool = false
+    @Published var mobileShareLanUrl: String = ""
+    @Published var mobileShareTailscaleUrl: String = ""
+    @Published var warpStatus: [String: Any] = [:]
+    @Published var isWarpBusy: Bool = false
+    private var netWatchTimer: Timer?
 
     var onTrayStateChanged: ((_ connected: Bool, _ connecting: Bool) -> Void)?
     var onShowUnstableAlert: ((_ status: DaemonStatus, _ defaultTw: String, _ twDelay: Int, _ top5: [RecommendedNode]) -> Void)?
@@ -1138,5 +1157,235 @@ final class AppViewModel: ObservableObject {
 
     func openDataFolder() {
         NSWorkspace.shared.open(URL(fileURLWithPath: AppPaths.dataDir))
+    }
+
+    // MARK: - v1.06 NetWatch / Mobile QR / Guarded Config / WARP Actions
+
+    func startNetWatchPolling() {
+        refreshNetWatchSnapshotAsync()
+        netWatchTimer?.invalidate()
+        netWatchTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.refreshNetWatchSnapshotAsync()
+        }
+    }
+
+    func stopNetWatchPolling() {
+        netWatchTimer?.invalidate()
+        netWatchTimer = nil
+    }
+
+    func refreshNetWatchSnapshotAsync() {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self, let snap = self.client.fetchNetWatchSnapshot(s) else { return }
+            DispatchQueue.main.async { self.netWatchSnapshot = snap }
+        }
+    }
+
+    func closeNetWatchConnection(id: String) {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.client.closeNetWatchConnection(s, id: id) {
+                self.showToast("已断开该连接")
+                self.refreshNetWatchSnapshotAsync()
+            }
+        }
+    }
+
+    func quickAddNetWatchRule(host: String, target: String) {
+        let clean = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return }
+        if let err = SovereigntyRuleGuard.validateRule(matchType: "DOMAIN-SUFFIX", value: clean, target: target == "{AI}" ? "CareyAI" : (target == "{PROXY}" ? "DOWNLOAD" : target)) {
+            showToast(err.message, isError: true)
+            return
+        }
+        settings.customRules.removeAll { $0.lowercased().contains(",\(clean),") }
+        settings.customRules.insert("DOMAIN-SUFFIX,\(clean),\(target)", at: 0)
+        applyGuardedSettings(reason: "NetWatch 快捷分流：\(clean) -> \(target)")
+    }
+
+    func runAiHealthCheckAsync() {
+        if isCheckingAiHealth { return }
+        isCheckingAiHealth = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let res = self.client.runAiHealthCheck(s)
+            DispatchQueue.main.async {
+                self.aiHealthResults = res
+                self.isCheckingAiHealth = false
+            }
+        }
+    }
+
+    func runFullDiagnoseAsync(includeTraceroute: Bool = false) {
+        if isRunningDiagnose { return }
+        isRunningDiagnose = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let rep = self.client.runFullDiagnose(s, includeTraceroute: includeTraceroute)
+            DispatchQueue.main.async {
+                self.fullDiagnoseReport = rep
+                if let r = rep, !r.aiHealth.isEmpty { self.aiHealthResults = r.aiHealth }
+                self.isRunningDiagnose = false
+            }
+        }
+    }
+
+    func runTracerouteAsync(host: String) {
+        if isRunningTraceroute { return }
+        isRunningTraceroute = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let tr = self.client.runTraceroute(s, host: host)
+            DispatchQueue.main.async {
+                self.isRunningTraceroute = false
+                if tr.ok {
+                    self.tracerouteHops = tr.hops
+                } else {
+                    self.showToast(tr.error ?? "路由追踪失败", isError: true)
+                }
+            }
+        }
+    }
+
+    func startMobileQrShareAsync(format: String) {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let info = self.client.startMobileQrShare(s, format: format) {
+                DispatchQueue.main.async {
+                    self.mobileShareLanUrl = info["lanUrl"] as? String ?? ""
+                    self.mobileShareTailscaleUrl = info["tailscaleUrl"] as? String ?? ""
+                }
+            }
+        }
+    }
+
+    func stopMobileQrShareAsync() {
+        let s = settings
+        bgQueue.async { [weak self] in
+            self?.client.stopMobileQrShare(s)
+        }
+    }
+
+    func applyGuardedSettings(reason: String, timeoutSec: Int = 60) {
+        let s = settings
+        SettingsStore.save(s)
+        guard status.serviceReachable && status.coreRunning else {
+            saveSettings(hotReloadIfRunning: true)
+            showToast("配置已保存")
+            return
+        }
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let res = self.client.applyConfigGuarded(s, reason: reason, timeoutSec: timeoutSec)
+            DispatchQueue.main.async {
+                if res.ok {
+                    self.status.pendingConfirm = res.pending
+                    self.showToast("已生效（60 秒确认期内未确认将自动回滚）")
+                } else if let err = res.error {
+                    self.settings = SettingsStore.load()
+                    self.showToast(err, isError: true)
+                } else {
+                    self.saveSettings(hotReloadIfRunning: true)
+                }
+            }
+            self.refreshStateAsync()
+        }
+    }
+
+    func confirmPendingConfig() {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let (ok, msg) = self.client.confirmGuardedConfig(s)
+            DispatchQueue.main.async {
+                if ok { self.status.pendingConfirm = nil }
+                self.showToast(msg.isEmpty ? "已确认保留配置" : msg, isError: !ok)
+            }
+            self.refreshStateAsync()
+        }
+    }
+
+    func rollbackPendingConfig() {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let (ok, msg) = self.client.rollbackGuardedConfig(s)
+            DispatchQueue.main.async {
+                self.settings = SettingsStore.load()
+                if ok { self.status.pendingConfirm = nil }
+                self.showToast(msg.isEmpty ? "已回滚到原配置" : msg, isError: !ok)
+            }
+            self.refreshStateAsync()
+        }
+    }
+
+    func refreshWarpStatusAsync() {
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self, let st = self.client.fetchWarpStatus(s) else { return }
+            DispatchQueue.main.async { self.warpStatus = st }
+        }
+    }
+
+    func registerWarpAsync(endpoint: String) {
+        if isWarpBusy { return }
+        isWarpBusy = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let res = self.client.registerWarp(s, endpoint: endpoint)
+            DispatchQueue.main.async {
+                self.isWarpBusy = false
+                let ok = (res?["ok"] as? Bool) ?? false
+                let msg = (res?["message"] as? String) ?? ((res?["error"] as? [String: Any])?["message"] as? String) ?? (ok ? "注册成功" : "注册失败")
+                self.showToast(msg, isError: !ok)
+                self.refreshWarpStatusAsync()
+                self.refreshStateAsync()
+            }
+        }
+    }
+
+    func toggleWarpAsync(enabled: Bool, mode: String, endpoint: String) {
+        if isWarpBusy { return }
+        isWarpBusy = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let res = self.client.toggleWarp(s, enabled: enabled, mode: mode, endpoint: endpoint)
+            DispatchQueue.main.async {
+                self.isWarpBusy = false
+                let ok = (res?["ok"] as? Bool) ?? false
+                if ok {
+                    self.settings = SettingsStore.load()
+                    if let res = res { self.warpStatus = res }
+                }
+                let msg = (res?["message"] as? String) ?? ((res?["error"] as? [String: Any])?["message"] as? String) ?? (ok ? "WARP 状态已更新" : "操作失败")
+                self.showToast(msg, isError: !ok)
+                self.refreshStateAsync()
+            }
+        }
+    }
+
+    func testWarpAsync() {
+        if isWarpBusy { return }
+        isWarpBusy = true
+        let s = settings
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let res = self.client.testWarp(s)
+            DispatchQueue.main.async {
+                self.isWarpBusy = false
+                let ok = (res?["endpointResolvable"] as? Bool) ?? false
+                let ms = (res?["probeMs"] as? Int) ?? 0
+                let ep = (res?["endpoint"] as? String) ?? s.warpEndpoint
+                self.showToast(ok ? "WARP 节点可达：\(ep)（\(ms)ms）" : "WARP 节点不可达：\(ep)", isError: !ok)
+            }
+        }
     }
 }

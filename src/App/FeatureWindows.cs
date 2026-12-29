@@ -452,6 +452,7 @@ namespace CareyClash.App
             listCard.Child = listStack;
             body.Children.Add(listCard);
 
+            bool changed=false;
             Action rebuildList = null;
             Action<string, string> setDomainRule = delegate(string dom, string targetToken)
             {
@@ -460,8 +461,7 @@ namespace CareyClash.App
                 if (settings.CustomRules == null) settings.CustomRules = new List<string>();
                 settings.CustomRules.RemoveAll(delegate(string r) { return r.IndexOf("," + clean + ",", StringComparison.OrdinalIgnoreCase) >= 0; });
                 settings.CustomRules.Insert(0, "DOMAIN-SUFFIX," + clean + "," + targetToken);
-                SettingsStore.Save(settings);
-                if (onRulesChanged != null) onRulesChanged();
+                changed=true;
                 rebuildList();
             };
 
@@ -531,8 +531,7 @@ namespace CareyClash.App
                         btns.Children.Add(MakeMiniRoutePill("删", false, ModalTheme.Rose, delegate
                         {
                             settings.CustomRules.Remove(item.RawLine);
-                            SettingsStore.Save(settings);
-                            if (onRulesChanged != null) onRulesChanged();
+                            changed=true;
                             rebuildList();
                         }));
                     }
@@ -546,6 +545,7 @@ namespace CareyClash.App
 
             rebuildList();
             win.ShowDialog();
+            if(changed&&onRulesChanged!=null)onRulesChanged();
         }
 
         private static Border CreateBrandIconBadge(string domain, string target)

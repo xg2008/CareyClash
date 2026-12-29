@@ -9,6 +9,7 @@ namespace CareyClash.Service
     {
         object PrepareUpgrade()
         {
+            if(pendingId!=null)return AgentJson.Fail("confirmation_pending");
             lock(_coreLock){
                 var s=SettingsStore.Load();
                 if(!IsCoreProcessAlive()||!ProbeController(s))return AgentJson.Fail("core_unavailable");

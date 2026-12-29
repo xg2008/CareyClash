@@ -1,8 +1,32 @@
-# CareyClash · Windows v1.05 公开版
+# CareyClash · Windows v1.06 公开版
+
+## Windows 1.06 使用说明
+
+「质检」页按进程列出活动连接，展开后可断开连接或添加域名规则。体检访问四个公开站点。深度诊断同时比较直连和代理的五次采样，勾选路由追踪会额外运行最多 8 秒。结果只在窗口内显示。
+
+「设置」中的「排序与应用」可拖动、置顶和停用规则。主权直连始终优先。修改分流规则后请在 60 秒内确认，超时或内核失联会恢复原配置。订阅导入、节点选择和系统级操作保留原有流程。
+
+扫码同步只导出分流策略。手机需自行添加节点并选择固定出口。临时链接仅供同一局域网或 Tailscale 上的设备读取，关闭窗口或满 10 分钟即失效。局域网使用明文 HTTP，请仅在可信网络分享。也可以直接导出文件。
+
+```powershell
+careyclash-cli mobile export --format shadowrocket --out phone.conf --json
+careyclash-cli mobile export --format stash --out phone.yaml --json
+careyclash-cli diag netwatch-snapshot --json
+careyclash-cli diag full-diagnose --include-traceroute --json
+careyclash-cli rule reorder --ids id1,id2 --dry-run --json
+careyclash-cli control rollback-pending --dry-run --json
+careyclash-cli warp status --json
+careyclash-cli warp enable --mode wireguard --dry-run --json
+```
+
+WARP 默认关闭，只在规则模式下用于下载。注册会向 Cloudflare 发送设备公钥，操作前请确认接受其服务条款。内置 WireGuard 无需额外程序。可选 MASQUE 需自行安装可信的 `core\usque.exe`，并在管理员保护的 `security\usque` 目录准备独立的 `config.json`。缺少程序或配置时可改用 WireGuard。服务只监听本地 SOCKS5 端口 29094。请勿分享设备凭据。
+
+七个 MCP 工具见 [SKILL.md](SKILL.md)。订阅和密钥不随分流模板导出。版本 1.05 升级至 1.06 时，安装程序使用 `--silent-upgrade --preserve-core` 可在内核哈希相同并通过健康检查时接管原进程。
+
 
 **CareyClash** 是一款跨端（Windows / macOS / Android）轻量级双通道代理客户端，基于 Mihomo (Clash Meta) 内核打造，专为重度 AI 工具使用者（Claude、ChatGPT、Gemini、Cursor、Codex、Antigravity 等）与日常高速上网零泄露分流而设计。
 
-## Windows v1.05
+## 接管与升级
 
 设置中的「AI 接管」默认关闭。本机 CLI 和远程 MCP 独立授权，可选择 30 分钟、2 小时或常驻。写入前先加上 `--dry-run` 预览，使用 `careyclash-cli rollback list` 查看快照。固定出口另有独立开关。远程 MCP 只接受回环和已验证的 Tailscale 连接。请像保管密码一样保管复制的远程 MCP 配置。
 

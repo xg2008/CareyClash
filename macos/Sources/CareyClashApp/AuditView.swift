@@ -9,24 +9,39 @@ struct AuditView: View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: 0) {
                 HStack {
-                    Text("节点质检")
+                    Text(vm.auditSubTab == 0 ? "节点质检" : "网络监测")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(theme.textPrimary)
                     Spacer()
-                    Button { vm.runClaudeAuditAsync() } label: {
-                        Text(vm.isAuditing ? "体检中..." : "重新质检")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(CCTheme.iosBlue)
-                            .cornerRadius(13)
+                    if vm.auditSubTab == 0 {
+                        Button { vm.runClaudeAuditAsync() } label: {
+                            Text(vm.isAuditing ? "体检中..." : "重新质检")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(CCTheme.iosBlue)
+                                .cornerRadius(13)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(vm.isAuditing)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isAuditing)
                 }
+                .padding(.bottom, 10)
+
+                // Segmented Switcher: Claude 10-Point Audit | NetWatch Live Diagnostics
+                HStack(spacing: 4) {
+                    subTabBtn(index: 0, title: "🛡 零泄露质检", badge: 0)
+                    subTabBtn(index: 1, title: "📡 网络监测 (NetWatch)", badge: vm.status.netwatchAnomalyCount)
+                }
+                .padding(3)
+                .background(theme.segTrack)
+                .cornerRadius(11)
                 .padding(.bottom, 12)
 
+                if vm.auditSubTab == 1 {
+                    NetWatchView(vm: vm)
+                } else {
                 let r = vm.auditResult ?? ClaudeCheckResult()
                 let ok1 = r.claudeReachable && r.regionAllowedForClaude
                 let ok10 = r.killSwitchActive && r.privateRelayOffSafe
@@ -170,6 +185,7 @@ struct AuditView: View {
                 }
                 .background(theme.card)
                 .cornerRadius(16)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 16)
@@ -177,6 +193,31 @@ struct AuditView: View {
         .onAppear {
             if vm.auditResult == nil { vm.runClaudeAuditAsync() }
         }
+    }
+
+    private func subTabBtn(index: Int, title: String, badge: Int) -> some View {
+        let active = vm.auditSubTab == index
+        return Button { vm.auditSubTab = index } label: {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 11.4, weight: active ? .bold : .semibold))
+                    .foregroundColor(active ? CCTheme.iosBlue : theme.textSub)
+                if badge > 0 {
+                    Text("\(badge)")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(CCTheme.rose)
+                        .clipShape(Capsule())
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(active ? theme.card : Color.clear)
+            .cornerRadius(8)
+        }
+        .buttonStyle(.plain)
     }
 
     private func bannerGradient(allOk: Bool) -> LinearGradient {

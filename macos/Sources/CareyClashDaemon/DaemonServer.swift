@@ -318,6 +318,101 @@ final class DaemonServer {
                 let meta = engine.agentControl.desktopMeta()
                 let resp = try JSONSerialization.data(withJSONObject: meta)
                 sendJson(fd, status: 200, body: resp)
+            // MARK: v1.06 NetWatch & Deep Diagnostics
+            case "diag/netwatch":
+                let snap = engine.netWatch.snapshot()
+                let data = try encoder.encode(snap)
+                sendJson(fd, status: 200, body: data)
+            case "diag/close_conn" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let id = obj["id"] as? String ?? ""
+                let ok = engine.netWatch.closeConnection(id: id)
+                let resp = try JSONSerialization.data(withJSONObject: ["ok": ok, "id": id])
+                sendJson(fd, status: ok ? 200 : 400, body: resp)
+            case "diag/ai_health":
+                let items = engine.netWatch.runAiHealthCheck()
+                let data = try encoder.encode(items)
+                sendJson(fd, status: 200, body: data)
+            case "diag/full_diagnose":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let incTr = (obj["includeTraceroute"] as? Bool) ?? rawPath.contains("traceroute=1")
+                let rep = engine.netWatch.runFullDiagnose(includeTraceroute: incTr)
+                let data = try encoder.encode(rep)
+                sendJson(fd, status: 200, body: data)
+            case "diag/traceroute":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let host = (obj["host"] as? String) ?? queryValue(rawPath, key: "host") ?? "1.1.1.1"
+                let tr = engine.netWatch.runTraceroute(host: host)
+                let hopsData = try encoder.encode(tr.hops)
+                let hopsObj = (try? JSONSerialization.jsonObject(with: hopsData)) ?? []
+                var payload: [String: Any] = ["ok": tr.ok, "host": tr.host, "hops": hopsObj]
+                if let err = tr.error { payload["error"] = err }
+                let resp = try JSONSerialization.data(withJSONObject: payload)
+                sendJson(fd, status: tr.ok ? 200 : 400, body: resp)
+            // MARK: v1.06 Mobile QR Share (Shadowrocket / Stash)
+            case "mobile/share_start" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let fmt = obj["format"] as? String ?? "shadowrocket"
+                let ttl = TimeInterval((obj["ttlSec"] as? NSNumber)?.intValue ?? 600)
+                let info = try engine.mobileShare.start(settings: SettingsStore.load(), format: fmt, ttlSec: max(30, min(ttl, 1800)))
+                let resp = try JSONSerialization.data(withJSONObject: info)
+                sendJson(fd, status: 200, body: resp)
+            case "mobile/share_stop" where method == "POST":
+                engine.mobileShare.stop()
+                sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
+            // MARK: v1.06 Guarded Config Apply & 60s Confirm Rollback
+            case "config/apply_guarded" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let reason = obj["reason"] as? String ?? "手动更新配置"
+                let timeoutSec = (obj["timeoutSec"] as? NSNumber)?.intValue ?? 60
+                let newSettings: AppSettings
+                if let sObj = obj["settings"], JSONSerialization.isValidJSONObject(sObj),
+                   let sData = try? JSONSerialization.data(withJSONObject: sObj),
+                   let decoded = try? JSONDecoder().decode(AppSettings.self, from: sData) {
+                    newSettings = decoded
+                } else {
+                    newSettings = SettingsStore.load()
+                }
+                let res = engine.guardedConfig.applyGuarded(newSettings: newSettings, reason: reason, timeoutSec: timeoutSec)
+                var out: [String: Any] = ["ok": res.ok]
+                if let st = res.status, let stData = try? encoder.encode(st),
+                   let stObj = try? JSONSerialization.jsonObject(with: stData) {
+                    out["pendingConfirm"] = stObj
+                }
+                if let err = res.error { out["error"] = err }
+                let resp = try JSONSerialization.data(withJSONObject: out)
+                sendJson(fd, status: res.ok ? 200 : 400, body: resp)
+            case "config/confirm" where method == "POST":
+                let res = engine.guardedConfig.confirm()
+                let resp = try JSONSerialization.data(withJSONObject: ["ok": res.ok, "message": res.message])
+                sendJson(fd, status: res.ok ? 200 : 409, body: resp)
+            case "config/rollback_pending" where method == "POST":
+                let res = engine.guardedConfig.rollbackPending()
+                let resp = try JSONSerialization.data(withJSONObject: ["ok": res.ok, "message": res.message])
+                sendJson(fd, status: res.ok ? 200 : 409, body: resp)
+            // MARK: v1.06 WARP Emergency Escape (Strict CareyAI Isolation)
+            case "warp/status":
+                let resp = try JSONSerialization.data(withJSONObject: engine.warpControl.status())
+                sendJson(fd, status: 200, body: resp)
+            case "warp/register" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let ep = obj["endpoint"] as? String ?? ""
+                let res = engine.warpControl.register(endpointOverride: ep)
+                let ok = (res["ok"] as? Bool) ?? false
+                let resp = try JSONSerialization.data(withJSONObject: res)
+                sendJson(fd, status: ok ? 200 : 500, body: resp)
+            case "warp/toggle" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let enabled = (obj["enabled"] as? Bool) ?? false
+                let mode = obj["mode"] as? String
+                let ep = obj["endpoint"] as? String
+                let res = engine.warpControl.toggle(enabled: enabled, mode: mode, endpoint: ep)
+                let ok = (res["ok"] as? Bool) ?? false
+                let resp = try JSONSerialization.data(withJSONObject: res)
+                sendJson(fd, status: ok ? 200 : 400, body: resp)
+            case "warp/test":
+                let resp = try JSONSerialization.data(withJSONObject: engine.warpControl.test())
+                sendJson(fd, status: 200, body: resp)
             case "agent/rpc" where method == "POST":
                 let localToken = engine.agentControl.tokens.localToken()
                 guard EmergencyEndpoint.matches(req.headers["authorization"] ?? "", token: localToken) else {
@@ -351,6 +446,18 @@ final class DaemonServer {
             let data = (try? JSONSerialization.data(withJSONObject: errObj)) ?? Data("{\"error\":\"internal\"}".utf8)
             sendJson(fd, status: 500, body: data)
         }
+    }
+
+    private func queryValue(_ rawPath: String, key: String) -> String? {
+        guard let qIdx = rawPath.firstIndex(of: "?") else { return nil }
+        let qs = rawPath[rawPath.index(after: qIdx)...]
+        for pair in qs.split(separator: "&") {
+            let kv = pair.split(separator: "=", maxSplits: 1)
+            if kv.count == 2 && String(kv[0]).lowercased() == key.lowercased() {
+                return String(kv[1]).removingPercentEncoding
+            }
+        }
+        return nil
     }
 
     private func sendJson(_ fd: Int32, status: Int, body: Data, extraHeaders: [String: String] = [:]) {

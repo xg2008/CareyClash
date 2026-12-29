@@ -229,7 +229,7 @@ namespace CareyClash.App
             _pollTimer = new DispatcherTimer();
             _pollTimer.Interval = TimeSpan.FromSeconds(3.5);
             _pollTimer.Tick += delegate { RefreshStateAsync(); };
-            _pollTimer.Start();
+            _pollTimer.Start();StartFeatureClock();
 
             RefreshStateAsync();
             if(Array.IndexOf(Environment.GetCommandLineArgs(),"--upgraded")<0)AutoSyncSubscriptionOnStartupAsync();
@@ -718,8 +718,9 @@ namespace CareyClash.App
 
             // Row 1: 4 Content Pages
             var pageHost = new Grid();
-            Grid.SetRow(pageHost, 1);
-            rootGrid.Children.Add(pageHost);
+            var dock = new DockPanel();
+            Grid.SetRow(dock,1);rootGrid.Children.Add(dock);
+            InstallBanners(dock);dock.Children.Add(pageHost);
 
             var home = BuildHomePage();
             _pageHome = new ScrollViewer { Content = home, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -1169,9 +1170,10 @@ namespace CareyClash.App
             _modalOpen = true;
             try
             {
-                RulesDialog.Show(_settings, _isDark, delegate
-                {
-                    if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                var draft=SettingsStore.Load();
+                RulesDialog.Show(draft,_isDark,delegate{
+                    if(_status.CoreRunning)GuardApply(new{draft.CustomRules});
+                    else{SettingsStore.Save(draft);_settings=draft;}
                 });
             }
             finally { _modalOpen = false; }
@@ -1185,6 +1187,7 @@ namespace CareyClash.App
                 string chosen = ProxyModeDialog.Show(_settings.Mode, _isDark);
                 if (!string.IsNullOrEmpty(chosen) && !string.Equals(chosen, _settings.Mode, StringComparison.OrdinalIgnoreCase))
                 {
+                    if(_status.CoreRunning){GuardApply(new{mode=chosen});return;}
                     _settings.Mode = chosen;
                     SettingsStore.Save(_settings);
                     if (_txtCardModeValue != null) _txtCardModeValue.Text = FormatModeName(chosen);
@@ -1321,6 +1324,7 @@ namespace CareyClash.App
             var stack = new StackPanel { Margin = new Thickness(0, 0, 0, 16) };
             sv.Content = stack;
 
+            Network(stack);
             var hdr = new Grid { Margin = new Thickness(2, 0, 2, 12) };
             hdr.Children.Add(new TextBlock { Text = "节点质检", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), VerticalAlignment = VerticalAlignment.Center });
 
@@ -1380,6 +1384,7 @@ namespace CareyClash.App
 
             stack.Children.Add(new TextBlock { Text = "设置", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), Margin = new Thickness(2, 0, 0, 10) });
 
+            SyncSettings(stack);
             // Group 1: General, Appearance, Backup, Auto-Update & Disclaimer
             stack.Children.Add(CreateGroupHeader("通用、外观与系统（v" + AppSettings.AppVersion + " " + _settings.EditionLabel() + "）"));
             var genCard = CreateIosGroupCard();
@@ -1520,39 +1525,39 @@ namespace CareyClash.App
 
             modStack.Children.Add(CreateBaseSettingRow("🔗", WpfColor.FromRgb(99, 102, 241), "AI 链式代理（下载通道中转 → AI 通道落地）", CreateIosToggle(_settings.EnableAiChainRelay, delegate(bool v)
             {
-                _settings.EnableAiChainRelay = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{EnableAiChainRelay=v});
+                else{_settings.EnableAiChainRelay=v;SettingsStore.Save(_settings);}
             }), true));
 
             _tglHighAvailRelay = CreateIosToggle(_settings.EnableHighAvailRelay, delegate(bool v)
             {
-                _settings.EnableHighAvailRelay = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{EnableHighAvailRelay=v});
+                else{_settings.EnableHighAvailRelay=v;SettingsStore.Save(_settings);}
             });
             modStack.Children.Add(CreateBaseSettingRow("♻", WpfColor.FromRgb(14, 165, 233), "CareyRelay 每 20 秒检查中转节点", _tglHighAvailRelay, true));
 
             modStack.Children.Add(CreateBaseSettingRow("🤖", WpfColor.FromRgb(16, 185, 129), "AI 工具走 AI 代理通道", CreateIosToggle(_settings.ModuleAiGoogle, delegate(bool v)
             {
-                _settings.ModuleAiGoogle = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{ModuleAiGoogle=v});
+                else{_settings.ModuleAiGoogle=v;SettingsStore.Save(_settings);}
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🎬", WpfColor.FromRgb(245, 158, 11), "专用文件下载走下载通道", CreateIosToggle(_settings.ModuleVideoAirport, delegate(bool v)
             {
-                _settings.ModuleVideoAirport = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{ModuleVideoAirport=v});
+                else{_settings.ModuleVideoAirport=v;SettingsStore.Save(_settings);}
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🇨🇳", WpfColor.FromRgb(0, 122, 255), "中国网站高速直连（不扣流量）", CreateIosToggle(_settings.ModuleCnDirect, delegate(bool v)
             {
-                _settings.ModuleCnDirect = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{ModuleCnDirect=v});
+                else{_settings.ModuleCnDirect=v;SettingsStore.Save(_settings);}
             }), true));
 
             modStack.Children.Add(CreateBaseSettingRow("🛡", WpfColor.FromRgb(244, 63, 94), "广告与系统遥测拦截模块", CreateIosToggle(_settings.ModulePrivacyBlock, delegate(bool v)
             {
-                _settings.ModulePrivacyBlock = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{ModulePrivacyBlock=v});
+                else{_settings.ModulePrivacyBlock=v;SettingsStore.Save(_settings);}
             }), false));
 
             // Group 4: Core & Anti-Leak Protection
@@ -1570,15 +1575,15 @@ namespace CareyClash.App
 
             _tglTun = CreateIosToggle(_settings.TunEnabled, delegate(bool v)
             {
-                _settings.TunEnabled = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{TunEnabled=v});
+                else{_settings.TunEnabled=v;SettingsStore.Save(_settings);}
             });
             coreStack.Children.Add(CreateBaseSettingRow("🌐", WpfColor.FromRgb(52, 199, 89), "自动开启 TUN 虚拟网卡", _tglTun, true));
 
             _tglStrictRoute = CreateIosToggle(_settings.StrictRoute, delegate(bool v)
             {
-                _settings.StrictRoute = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{StrictRoute=v});
+                else{_settings.StrictRoute=v;SettingsStore.Save(_settings);}
             });
             coreStack.Children.Add(CreateBaseSettingRow("🔒", WpfColor.FromRgb(88, 86, 214), "严格防泄露路由（阻断绕过本地IP）", _tglStrictRoute, true));
 
@@ -1605,8 +1610,8 @@ namespace CareyClash.App
 
             _tglBlockQuic = CreateIosToggle(_settings.BlockQuic, delegate(bool v)
             {
-                _settings.BlockQuic = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{BlockQuic=v});
+                else{_settings.BlockQuic=v;SettingsStore.Save(_settings);}
             });
             coreStack.Children.Add(CreateBaseSettingRow("🚀", WpfColor.FromRgb(255, 45, 85), "屏蔽 QUIC (防机场 UDP 断流)", _tglBlockQuic, true));
 
@@ -1637,8 +1642,8 @@ namespace CareyClash.App
 
             _tglAllowLan = CreateIosToggle(_settings.AllowLan, delegate(bool v)
             {
-                _settings.AllowLan = v; SettingsStore.Save(_settings);
-                if (_status.CoreRunning) RunBackground(delegate { _client.HotReloadConfig(_settings); RefreshStateAsync(); });
+                if(_status.CoreRunning)GuardApply(new{AllowLan=v});
+                else{_settings.AllowLan=v;SettingsStore.Save(_settings);}
             });
             coreStack.Children.Add(CreateBaseSettingRow("📡", WpfColor.FromRgb(142, 142, 147), "局域网共享代理（默认关更安全）", _tglAllowLan, true));
 
@@ -2536,15 +2541,7 @@ namespace CareyClash.App
 
                 var btnAdd = CreatePillActionButton("应用", true, delegate
                 {
-                    RunBackground(delegate
-                    {
-                        try
-                        {
-                            _client.ApplyNaturalRuleCommand(_settings, captured.RuleLine);
-                            InvokeUi(delegate { ShowModalInfo("已应用规则并热更新：\n" + captured.RuleLine); LoadRuleSuggestions(); });
-                        }
-                        catch (Exception ex) { InvokeUi(delegate { ShowModalInfo("应用失败：" + ex.Message); }); }
-                    });
+                    ApplyQuickDomainRule(captured.RuleLine);
                 }, new Thickness(8, 0, 0, 0));
                 btnAdd.VerticalAlignment = VerticalAlignment.Center;
                 Grid.SetColumn(btnAdd, 1);
@@ -2558,19 +2555,8 @@ namespace CareyClash.App
         {
             string cmd = _txtRuleCmd.Text.Trim();
             if (string.IsNullOrEmpty(cmd)) return;
-            RunBackground(delegate
-            {
-                try
-                {
-                    string added = _client.ApplyNaturalRuleCommand(_settings, cmd);
-                    InvokeUi(delegate
-                    {
-                        _txtRuleCmd.Text = "";
-                        ShowModalInfo("规则已生效并热重载：\n" + added);
-                    });
-                }
-                catch (Exception ex) { InvokeUi(delegate { ShowModalInfo(ex.Message); }); }
-            });
+            ApplyQuickDomainRule(cmd);
+            _txtRuleCmd.Text="";
         }
 
         private string AvailableDownloadDefault()
@@ -3221,15 +3207,13 @@ namespace CareyClash.App
 
         private void ApplyQuickDomainRule(string cmd)
         {
-            RunBackground(delegate
-            {
-                try
-                {
-                    string added = _client.ApplyNaturalRuleCommand(_settings, cmd);
-                    InvokeUi(delegate { ShowModalInfo("规则已生效并热重载：\n" + added); LoadRecentDomains(); });
-                }
-                catch (Exception ex) { InvokeUi(delegate { ShowModalInfo("设置失败：" + ex.Message); }); }
-            });
+            try{
+                var draft=SettingsStore.Load();
+                _client.ApplyNaturalRuleCommand(draft,cmd,true);
+                var owner=_txtRuleCmd==null?null:Window.GetWindow(_txtRuleCmd);
+                if(owner!=null&&owner!=this)owner.Close();
+                GuardApply(new{draft.CustomRules});
+            }catch{Message106("请检查分流指令和域名。");}
         }
 
         private void OnImportLocalFileClicked()
@@ -3482,6 +3466,7 @@ namespace CareyClash.App
             {
                 var st = _client.GetDaemonStatus(_settings);
                 _status = st;
+                InvokeUi(UpdateBanners);
 
                 List<ProxyNodeInfo> nodes = null;
                 List<ProxyNodeInfo> aiNodes = null;
@@ -4082,6 +4067,7 @@ namespace CareyClash.App
             if (!_isExiting) { e.Cancel = true; CollapseToTray(false); return; }
             if (_glass != null) { _glass.Dispose(); _glass = null; }
             SystemEvents.PowerModeChanged -= OnSystemPowerModeChanged;
+            if(featureClock!=null)featureClock.Stop();
             if (_pollTimer != null) _pollTimer.Stop();
             if (_trayIcon != null) _trayIcon.Visible = false;
             base.OnClosing(e);

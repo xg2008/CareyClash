@@ -120,6 +120,119 @@ final class CoreClient {
         return ((obj["ok"] as? Bool) ?? false, (obj["message"] as? String) ?? "")
     }
 
+    // MARK: - v1.06 NetWatch / Mobile QR / Guarded Config / WARP Daemon Calls
+
+    func fetchNetWatchSnapshot(_ settings: AppSettings) -> NetWatchSnapshot? {
+        guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.servicePort)/diag/netwatch", body: nil, secret: nil, timeoutSec: 3.5) else { return nil }
+        return try? JSONDecoder().decode(NetWatchSnapshot.self, from: data)
+    }
+
+    func closeNetWatchConnection(_ settings: AppSettings, id: String) -> Bool {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["id": id]),
+              let body = String(data: payload, encoding: .utf8) else { return false }
+        return httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/diag/close_conn", body: body, secret: nil, timeoutSec: 3.0) != nil
+    }
+
+    func runAiHealthCheck(_ settings: AppSettings) -> [AiPlatformProbeResult] {
+        guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.servicePort)/diag/ai_health", body: nil, secret: nil, timeoutSec: 10.0),
+              let arr = try? JSONDecoder().decode([AiPlatformProbeResult].self, from: data) else { return [] }
+        return arr
+    }
+
+    func runFullDiagnose(_ settings: AppSettings, includeTraceroute: Bool = false) -> FullDiagnoseReport? {
+        let body = "{\"includeTraceroute\":\(includeTraceroute ? "true" : "false")}"
+        guard let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/diag/full_diagnose", body: body, secret: nil, timeoutSec: 25.0) else { return nil }
+        return try? JSONDecoder().decode(FullDiagnoseReport.self, from: data)
+    }
+
+    func runTraceroute(_ settings: AppSettings, host: String) -> (ok: Bool, hops: [TracerouteHop], error: String?) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["host": host]),
+              let body = String(data: payload, encoding: .utf8),
+              let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/diag/traceroute", body: body, secret: nil, timeoutSec: 12.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, [], "守护服务未响应")
+        }
+        let ok = (obj["ok"] as? Bool) ?? false
+        var hops: [TracerouteHop] = []
+        if let rawHops = obj["hops"], let hData = try? JSONSerialization.data(withJSONObject: rawHops),
+           let decoded = try? JSONDecoder().decode([TracerouteHop].self, from: hData) {
+            hops = decoded
+        }
+        return (ok, hops, obj["error"] as? String)
+    }
+
+    func startMobileQrShare(_ settings: AppSettings, format: String) -> [String: Any]? {
+        let body = "{\"format\":\"\(format)\",\"ttlSec\":600}"
+        guard let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/mobile/share_start", body: body, secret: nil, timeoutSec: 4.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func stopMobileQrShare(_ settings: AppSettings) {
+        _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/mobile/share_stop", body: "{}", secret: nil, timeoutSec: 2.0)
+    }
+
+    func applyConfigGuarded(_ settings: AppSettings, reason: String, timeoutSec: Int = 60) -> (ok: Bool, pending: PendingConfigConfirm?, error: String?) {
+        guard let sData = try? JSONEncoder().encode(settings),
+              let sObj = try? JSONSerialization.jsonObject(with: sData),
+              let payload = try? JSONSerialization.data(withJSONObject: ["reason": reason, "timeoutSec": timeoutSec, "settings": sObj]),
+              let body = String(data: payload, encoding: .utf8),
+              let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/config/apply_guarded", body: body, secret: nil, timeoutSec: 10.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, nil, nil)
+        }
+        let ok = (obj["ok"] as? Bool) ?? false
+        var pending: PendingConfigConfirm?
+        if let pObj = obj["pendingConfirm"], let pData = try? JSONSerialization.data(withJSONObject: pObj) {
+            pending = try? JSONDecoder().decode(PendingConfigConfirm.self, from: pData)
+        }
+        return (ok, pending, obj["error"] as? String)
+    }
+
+    func confirmGuardedConfig(_ settings: AppSettings) -> (Bool, String) {
+        guard let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/config/confirm", body: "{}", secret: nil, timeoutSec: 3.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, "守护服务未响应")
+        }
+        return ((obj["ok"] as? Bool) ?? false, (obj["message"] as? String) ?? "")
+    }
+
+    func rollbackGuardedConfig(_ settings: AppSettings) -> (Bool, String) {
+        guard let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/config/rollback_pending", body: "{}", secret: nil, timeoutSec: 5.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, "守护服务未响应")
+        }
+        return ((obj["ok"] as? Bool) ?? false, (obj["message"] as? String) ?? "")
+    }
+
+    func fetchWarpStatus(_ settings: AppSettings) -> [String: Any]? {
+        guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.servicePort)/warp/status", body: nil, secret: nil, timeoutSec: 3.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func registerWarp(_ settings: AppSettings, endpoint: String) -> [String: Any]? {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["endpoint": endpoint]),
+              let body = String(data: payload, encoding: .utf8),
+              let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/warp/register", body: body, secret: nil, timeoutSec: 15.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func toggleWarp(_ settings: AppSettings, enabled: Bool, mode: String, endpoint: String) -> [String: Any]? {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["enabled": enabled, "mode": mode, "endpoint": endpoint]),
+              let body = String(data: payload, encoding: .utf8),
+              let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/warp/toggle", body: body, secret: nil, timeoutSec: 10.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func testWarp(_ settings: AppSettings) -> [String: Any]? {
+        guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.servicePort)/warp/test", body: nil, secret: nil, timeoutSec: 6.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
     func startCore(_ settings: inout AppSettings) throws {
         if settings.disableSystemProxy { disableMacSystemProxy() }
         if !FileManager.default.fileExists(atPath: AppPaths.runtimeConfigPath) {

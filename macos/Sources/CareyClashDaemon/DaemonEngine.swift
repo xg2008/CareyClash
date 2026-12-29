@@ -12,6 +12,10 @@ final class DaemonEngine {
     private var adoptedCorePid: Int32 = 0
     private var stopping = false
     lazy var agentControl: AgentControlEngine = AgentControlEngine(engine: self)
+    lazy var netWatch: NetWatchService = NetWatchService(engine: self)
+    lazy var mobileShare: MobileQrShareServer = MobileQrShareServer()
+    lazy var guardedConfig: GuardedConfigManager = GuardedConfigManager(engine: self)
+    lazy var warpControl: WarpRuntimeController = WarpRuntimeController(engine: self)
     private var shouldRunCore = true
     private var healingInProgress = false
     private var lastHealDate = Date.distantPast
@@ -117,6 +121,8 @@ final class DaemonEngine {
         wakeDetectorTimer?.cancel(); wakeDetectorTimer = nil
         sovereigntyTimer?.cancel(); sovereigntyTimer = nil
         pathMonitor?.cancel(); pathMonitor = nil
+        mobileShare.stop()
+        warpControl.stopUsque()
         if shouldPreserveCoreForUpgrade() {
             let livePid = currentLiveCorePid()
             log("Seamless upgrade handoff active: preserving live mihomo PID \(livePid) without tearing down TUN/proxy/pf.")
@@ -220,6 +226,13 @@ final class DaemonEngine {
         st.alertId = alertId
         st.recommendedNodes = recommendedNodes
         alertLock.unlock()
+
+        // v1.06 runtime fields
+        st.pendingConfirm = guardedConfig.currentStatus()
+        st.warpEnabled = settings.warpEmergencyEnabled
+        st.warpMode = settings.warpMode
+        st.warpRegistered = WarpCredentialsStore.load()?.isValid == true
+        st.netwatchAnomalyCount = netWatch.cachedAnomalyCount
         return st
     }
 

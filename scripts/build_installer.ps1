@@ -9,7 +9,7 @@ Set-Location $RootDir
 $Edition = if ($PrivateBuild) { "Private" } else { "OpenSource" }
 $buildFlags = @()
 if ($PrivateBuild) { $buildFlags += "-PrivateBuild" }
-$Version = "v1.05"
+$Version = "v1.06"
 $SetupName = "CareyClash_${Edition}_${Version}_Setup.exe"
 
 Write-Host "==========================================================" -ForegroundColor Cyan
@@ -67,6 +67,7 @@ if (-not (Test-Path $coreExe)) {
 }
 Copy-Item $coreExe (Join-Path $stageDir "core\mihomo.exe") -Force
 
+Copy-Item -LiteralPath (Join-Path $RootDir "SKILL.md") -Destination $stageDir -Force
 foreach ($sc in @("install_service.ps1", "optimize_network.ps1", "disable_browser_doh.ps1", "download_core.ps1", "killswitch_fw.ps1", "disable_ipv6.ps1")) {
     $srcSc = Join-Path $RootDir "scripts\$sc"
     if (Test-Path $srcSc) { Copy-Item $srcSc (Join-Path $stageDir "scripts\$sc") -Force }
@@ -99,7 +100,7 @@ Write-Host "[3/4] Compiling single-file Apple-style installer EXE ..." -Foregrou
 $outExe = Join-Path $RootDir "release\$SetupName"
 $manifestPath = Join-Path $RootDir "src\Installer\app.manifest"
 $instArgs = @(
-    "/nologo", "/codepage:65001", "/optimize+", "/target:winexe", "/out:$outExe",
+    "/nologo", "/langversion:5", "/codepage:65001", "/optimize+", "/target:winexe", "/out:$outExe",
     "/win32manifest:$manifestPath",
     "/resource:$zipPath,CareyClashPayload.zip",
     "/r:System.dll", "/r:System.Core.dll", "/r:System.Windows.Forms.dll", "/r:System.Xaml.dll",

@@ -16,15 +16,17 @@ namespace CareyClash.App
     {
         static Map DesktopRequest(string endpoint,object payload)
         {
-            var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+SettingsStore.Load().ServicePort+"/agent/"+endpoint);
-            req.Proxy=null;req.AllowAutoRedirect=false;req.Method="POST";req.ContentType="application/json";req.Timeout=25000;
+            var req=(HttpWebRequest)WebRequest.Create("http://127.0.0.1:"+SettingsStore.Load().ServicePort+(endpoint.StartsWith("/")?endpoint:"/agent/"+endpoint));
+            req.Proxy=null;req.AllowAutoRedirect=false;req.Method=payload==null?"GET":"POST";req.ContentType="application/json";req.Timeout=25000;
             req.Headers["Authorization"]="Bearer "+File.ReadAllText(Path.Combine(AppPaths.BaseDir,"desktop-key")).Trim();
-            byte[] b=Encoding.UTF8.GetBytes(AgentJson.Encode(payload));req.ContentLength=b.Length;
-            using(var stream=req.GetRequestStream())stream.Write(b,0,b.Length);
+            if(payload!=null){
+                byte[] b=Encoding.UTF8.GetBytes(AgentJson.Encode(payload));req.ContentLength=b.Length;
+                using(var stream=req.GetRequestStream())stream.Write(b,0,b.Length);
+            }
             using(var resp=req.GetResponse())
             using(var r=new StreamReader(resp.GetResponseStream())){
                 var result=AgentJson.Parse(r.ReadToEnd());
-                if(result.Get("ok")!="True")throw new IOException();
+                if(!endpoint.StartsWith("/")&&result.Get("ok")!="True")throw new IOException();
                 return result;
             }
         }

@@ -9,7 +9,9 @@ final class DaemonEngine {
     private let logLock = NSLock()
 
     private var coreProcess: Process?
+    private var adoptedCorePid: Int32 = 0
     private var stopping = false
+    lazy var agentControl: AgentControlEngine = AgentControlEngine(engine: self)
     private var shouldRunCore = true
     private var healingInProgress = false
     private var lastHealDate = Date.distantPast
@@ -52,6 +54,7 @@ final class DaemonEngine {
 
     func start() {
         stopping = false
+        _ = agentControl.tokens.localToken()
         log("CareyClashDaemon starting (boot-first dual-channel protection)...")
 
         startNetworkMonitor()
@@ -61,6 +64,10 @@ final class DaemonEngine {
             guard let self = self else { return }
             var settings = SettingsStore.load()
             ConfigBuilder.ensureBuiltInSubscription(&settings)
+            if self.tryAdoptSeamlessUpgradeCore(settings) {
+                self.checkWifiOnDemand(settings)
+                return
+            }
             if FileManager.default.isExecutableFile(atPath: AppPaths.coreBinPath) {
                 self.shouldRunCore = true
                 do {
@@ -110,6 +117,11 @@ final class DaemonEngine {
         wakeDetectorTimer?.cancel(); wakeDetectorTimer = nil
         sovereigntyTimer?.cancel(); sovereigntyTimer = nil
         pathMonitor?.cancel(); pathMonitor = nil
+        if shouldPreserveCoreForUpgrade() {
+            let livePid = currentLiveCorePid()
+            log("Seamless upgrade handoff active: preserving live mihomo PID \(livePid) without tearing down TUN/proxy/pf.")
+            return
+        }
         stopCoreInternal()
     }
 
@@ -169,8 +181,8 @@ final class DaemonEngine {
         stateLock.unlock()
         st.serviceReachable = true
         coreLock.lock()
-        let running = coreProcess?.isRunning ?? false
-        let pid = running ? (coreProcess?.processIdentifier ?? 0) : 0
+        let pid = currentLiveCorePidUnlocked()
+        let running = pid > 0
         coreLock.unlock()
 
         st.coreRunning = running
@@ -876,9 +888,119 @@ final class DaemonEngine {
 
     // MARK: - Core Process Management
 
-    private func isCoreProcessAlive() -> Bool {
+    private func currentLiveCorePidUnlocked() -> Int32 {
+        if let p = coreProcess, p.isRunning {
+            return p.processIdentifier
+        }
+        if adoptedCorePid > 0 {
+            if kill(adoptedCorePid, 0) == 0 {
+                return adoptedCorePid
+            }
+            adoptedCorePid = 0
+        }
+        return 0
+    }
+
+    func currentLiveCorePid() -> Int32 {
         coreLock.lock(); defer { coreLock.unlock() }
-        return coreProcess?.isRunning ?? false
+        return currentLiveCorePidUnlocked()
+    }
+
+    private func isCoreProcessAlive() -> Bool {
+        currentLiveCorePid() > 0
+    }
+
+    private func shouldPreserveCoreForUpgrade() -> Bool {
+        guard let handoff = UpgradeHandoff.load(), handoff.isFresh() else { return false }
+        let livePid = currentLiveCorePid()
+        return livePid > 0 && (handoff.mihomoPid == 0 || handoff.mihomoPid == livePid)
+    }
+
+    private func tryAdoptSeamlessUpgradeCore(_ settings: AppSettings) -> Bool {
+        guard let handoff = UpgradeHandoff.load(), handoff.isFresh(), handoff.mihomoPid > 0 else {
+            return false
+        }
+        guard kill(handoff.mihomoPid, 0) == 0 else {
+            UpgradeHandoff.clear()
+            return false
+        }
+        let diskSha = CareyCrypto.sha256File(AppPaths.coreBinPath)
+        guard !diskSha.isEmpty, diskSha == handoff.mihomoSha256, probeController(settings) else {
+            log("Upgrade handoff present but core binary changed or controller unreachable; performing clean fast restart.")
+            return false
+        }
+        coreLock.lock()
+        adoptedCorePid = handoff.mihomoPid
+        coreLock.unlock()
+        shouldRunCore = true
+        stateLock.lock()
+        healthState = "ok"
+        lastError = ""
+        if !handoff.activeAiNode.isEmpty { activeAiNode = handoff.activeAiNode }
+        stateLock.unlock()
+        UpgradeHandoff.clear()
+        log("Adopted live mihomo PID=\(handoff.mihomoPid) via seamless upgrade handoff (0ms downtime).")
+        return true
+    }
+
+    func apiPrepareUpgrade() -> UpgradeHandoff {
+        let settings = SettingsStore.load()
+        let pid = currentLiveCorePid()
+        let sha = CareyCrypto.sha256File(AppPaths.coreBinPath)
+        let aiNode = currentGroupNodeForAgent(settings, group: settings.aiGroupName) ?? settings.defaultAiNode
+        let dlNode = currentDownloadNodeForAgent(settings) ?? settings.defaultDownloadNode
+        let relayNode = currentGroupNodeForAgent(settings, group: "CareyRelay") ?? ""
+        let handoff = UpgradeHandoff(
+            version: AppSettings.appVersion,
+            createdAtUtc: AgentPermission.formatIsoDate(Date()),
+            ttlSec: 120,
+            preserveCore: pid > 0,
+            mihomoPid: pid,
+            mihomoSha256: sha,
+            controllerPort: settings.controllerPort,
+            tunActive: settings.tunEnabled,
+            systemProxyActive: !settings.disableSystemProxy,
+            activeAiNode: aiNode,
+            activeDownloadNode: dlNode,
+            activeRelayNode: relayNode
+        )
+        _ = handoff.save()
+        log("Prepared seamless upgrade handoff: mihomoPid=\(pid), sha256=\(String(sha.prefix(12)))")
+        return handoff
+    }
+
+    func apiApplyUpgrade(stagedAppPath: String) -> (Bool, String) {
+        guard geteuid() == 0 else {
+            return (false, "仅 root LaunchDaemon 支持免密自更新，请使用 install_daemon.sh upgrade")
+        }
+        let cleanPath = URL(fileURLWithPath: stagedAppPath).standardizedFileURL.path
+        let fm = FileManager.default
+        let plistPath = (cleanPath as NSString).appendingPathComponent("Contents/Info.plist")
+        guard fm.fileExists(atPath: plistPath),
+              let plist = NSDictionary(contentsOfFile: plistPath),
+              (plist["CFBundleIdentifier"] as? String) == "com.careyclash.mac" else {
+            return (false, "暂存应用包校验失败（缺少 com.careyclash.mac Info.plist）")
+        }
+        let verify = Self.runQuickCommand("/usr/bin/codesign", ["--verify", "--deep", "--strict", cleanPath])
+        guard verify != nil else {
+            return (false, "暂存应用包代码签名核验失败")
+        }
+        let upgradeScript = (cleanPath as NSString).appendingPathComponent("Contents/Resources/Scripts/install_daemon.sh")
+        guard fm.isExecutableFile(atPath: upgradeScript) else {
+            return (false, "暂存包缺少 install_daemon.sh")
+        }
+        _ = apiPrepareUpgrade()
+        let daemonSrc = (cleanPath as NSString).appendingPathComponent("Contents/MacOS/CareyClashDaemon")
+        let cliSrc = (cleanPath as NSString).appendingPathComponent("Contents/MacOS/careyclash-cli")
+        let coreSrc = (cleanPath as NSString).appendingPathComponent("Contents/Resources/Core")
+        workQueue.asyncAfter(deadline: .now() + 0.35) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/bash")
+            p.arguments = [upgradeScript, "upgrade", cleanPath, daemonSrc, cliSrc, coreSrc]
+            try? p.run()
+        }
+        log("Scheduled root zero-downtime self-upgrade from \(cleanPath)")
+        return (true, "已启动无感热升级")
     }
 
     private func startCoreInternal(_ settings: AppSettings) throws {
@@ -905,26 +1027,17 @@ final class DaemonEngine {
         p.arguments = ["-d", AppPaths.dataDir, "-f", AppPaths.runtimeConfigPath]
         p.currentDirectoryURL = URL(fileURLWithPath: AppPaths.dataDir)
 
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let d = handle.availableData
-            if !d.isEmpty, let txt = String(data: d, encoding: .utf8) {
-                for line in txt.components(separatedBy: .newlines) where !line.isEmpty {
-                    self?.appendCoreLog(line)
-                }
-            }
+        // Direct file handles prevent SIGPIPE on live mihomo when daemon exits during zero-downtime upgrade handoff
+        if !FileManager.default.fileExists(atPath: AppPaths.coreLogPath) {
+            FileManager.default.createFile(atPath: AppPaths.coreLogPath, contents: nil)
         }
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let d = handle.availableData
-            if !d.isEmpty, let txt = String(data: d, encoding: .utf8) {
-                for line in txt.components(separatedBy: .newlines) where !line.isEmpty {
-                    self?.appendCoreLog("[ERR] \(line)")
-                }
-            }
+        if let logHandle = FileHandle(forWritingAtPath: AppPaths.coreLogPath) {
+            logHandle.seekToEndOfFile()
+            p.standardOutput = logHandle
+            p.standardError = logHandle
+        } else {
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
         }
 
         try p.run()
@@ -945,18 +1058,33 @@ final class DaemonEngine {
     }
 
     private func stopCoreUnlocked() {
-        guard let p = coreProcess else { return }
-        if p.isRunning {
-            p.terminate()
-            let deadline = Date().addingTimeInterval(2.5)
-            while p.isRunning && Date() < deadline {
-                usleep(100_000)
-            }
+        if let p = coreProcess {
             if p.isRunning {
-                kill(p.processIdentifier, SIGKILL)
+                p.terminate()
+                let deadline = Date().addingTimeInterval(2.5)
+                while p.isRunning && Date() < deadline {
+                    usleep(100_000)
+                }
+                if p.isRunning {
+                    kill(p.processIdentifier, SIGKILL)
+                }
             }
+            coreProcess = nil
         }
-        coreProcess = nil
+        if adoptedCorePid > 0 {
+            let pid = adoptedCorePid
+            if kill(pid, 0) == 0 {
+                kill(pid, SIGTERM)
+                let deadline = Date().addingTimeInterval(2.5)
+                while kill(pid, 0) == 0 && Date() < deadline {
+                    usleep(100_000)
+                }
+                if kill(pid, 0) == 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+            adoptedCorePid = 0
+        }
     }
 
     // MARK: - Mihomo Loopback REST Helpers
@@ -1226,7 +1354,7 @@ final class DaemonEngine {
             let ownCorePath = URL(fileURLWithPath: AppPaths.coreBinPath).standardizedFileURL.path.lowercased()
             let selfPid = ProcessInfo.processInfo.processIdentifier
             coreLock.lock()
-            let ownMihomoPid = coreProcess?.processIdentifier ?? -1
+            let ownMihomoPid = currentLiveCorePidUnlocked()
             coreLock.unlock()
 
             for line in psOut.components(separatedBy: .newlines) {
@@ -1274,6 +1402,119 @@ final class DaemonEngine {
             stateLock.unlock()
             log("[SOVEREIGNTY] \(reason)")
         }
+    }
+
+    // MARK: - Agent Control Bridge Helpers
+
+    func currentDownloadNodeForAgent(_ settings: AppSettings) -> String? {
+        currentDownload(settings)
+    }
+
+    func currentGroupNodeForAgent(_ settings: AppSettings, group: String) -> String? {
+        let enc = group.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? group
+        guard let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: "/proxies/\(enc)", body: nil, secret: settings.controllerSecret, timeoutSec: 2.0),
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return nil }
+        return obj["now"] as? String
+    }
+
+    func fetchGroupNodesForAgent(_ settings: AppSettings, group: String) -> [String] {
+        fetchGroupNodes(settings, targetGroup: group)
+    }
+
+    func testNodeDelayForAgent(_ settings: AppSettings, nodeName: String) -> Int {
+        testSingleDelay(settings, nodeName: nodeName)
+    }
+
+    func selectProxyForAgent(_ settings: AppSettings, group: String, node: String) -> Bool {
+        selectProxyInMihomo(settings, groupName: group, nodeName: node)
+    }
+
+    func fetchMihomoRulesForAgent(_ settings: AppSettings) -> [[String: Any]] {
+        guard let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: "/rules", body: nil, secret: settings.controllerSecret, timeoutSec: 2.5),
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let rules = obj["rules"] as? [[String: Any]] else { return [] }
+        return rules
+    }
+
+    func fetchConnectionsForAgent(_ settings: AppSettings, limit: Int, failuresOnly: Bool) -> [[String: Any]] {
+        guard let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: "/connections", body: nil, secret: settings.controllerSecret, timeoutSec: 2.5),
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+              let conns = obj["connections"] as? [[String: Any]] else { return [] }
+        var out: [[String: Any]] = []
+        for c in conns {
+            let meta = c["metadata"] as? [String: Any] ?? [:]
+            let chains = c["chains"] as? [String] ?? []
+            let host = (meta["host"] as? String ?? "").isEmpty ? (meta["destinationIP"] as? String ?? "") : (meta["host"] as? String ?? "")
+            let rule = c["rule"] as? String ?? ""
+            let isRejected = chains.contains(where: { $0.uppercased().contains("REJECT") })
+            if failuresOnly && !isRejected { continue }
+            out.append([
+                "id": c["id"] as? String ?? "",
+                "host": host,
+                "port": meta["destinationPort"] as? String ?? "",
+                "network": meta["network"] as? String ?? "",
+                "process": meta["process"] as? String ?? "",
+                "rule": rule,
+                "chains": chains,
+                "upload": (c["upload"] as? NSNumber)?.int64Value ?? 0,
+                "download": (c["download"] as? NSNumber)?.int64Value ?? 0
+            ])
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    func readRecentLogsForAgent(limit: Int) -> [String] {
+        let serviceLines = (try? String(contentsOfFile: AppPaths.serviceLogPath, encoding: .utf8))?.components(separatedBy: .newlines).filter { !$0.isEmpty } ?? []
+        let coreLines = (try? String(contentsOfFile: AppPaths.coreLogPath, encoding: .utf8))?.components(separatedBy: .newlines).filter { !$0.isEmpty } ?? []
+        let combined = Array(serviceLines.suffix(limit / 2)) + Array(coreLines.suffix(limit - limit / 2))
+        return combined.map { AgentRedactor.redact($0) }
+    }
+
+    func dnsLookupForAgent(_ settings: AppSettings, domain: String) -> [String: Any] {
+        let enc = domain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? domain
+        if let json = loopbackHttp(method: "GET", port: settings.controllerPort, path: "/dns/query?name=\(enc)&type=A", body: nil, secret: settings.controllerSecret, timeoutSec: 3.0),
+           let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] {
+            return ["domain": domain, "source": "mihomo", "result": obj]
+        }
+        return ["domain": domain, "source": "unavailable", "result": [:]]
+    }
+
+    func httpProbeForAgent(_ settings: AppSettings, urlStr: String) -> [String: Any] {
+        guard let url = URL(string: urlStr) else {
+            return ["url": urlStr, "ok": false, "statusCode": 0, "elapsedMs": 0]
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+        req.httpMethod = "HEAD"
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 6.0
+        let session = URLSession(configuration: cfg)
+        let sem = DispatchSemaphore(value: 0)
+        let started = Date()
+        var statusCode = 0
+        var errMsg = ""
+        session.dataTask(with: req) { _, resp, err in
+            if let http = resp as? HTTPURLResponse { statusCode = http.statusCode }
+            if let err = err { errMsg = err.localizedDescription }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 7.0)
+        session.invalidateAndCancel()
+        let ms = Int(Date().timeIntervalSince(started) * 1000)
+        return ["url": urlStr, "ok": statusCode >= 200 && statusCode < 400, "statusCode": statusCode, "elapsedMs": ms, "error": errMsg]
+    }
+
+    func closeAllConnectionsForAgent(_ settings: AppSettings) {
+        flushMihomoConnections(settings)
+    }
+
+    func setModeForAgent(_ settings: AppSettings, mode: String) {
+        setMihomoMode(settings, mode: mode)
+    }
+
+    func verifyPostChangeHealth(_ settings: AppSettings) -> Bool {
+        guard isCoreProcessAlive() else { return false }
+        return probeController(settings)
     }
 
     // MARK: - Logging

@@ -86,6 +86,10 @@ table <careyclash_proxies> persist { ${ips} }
 
 # 1. Always allow loopback, LAN, Tailscale (CareyDock/T3), mDNS, DHCP, Tailscale WireGuard P2P
 pass quick on lo0 all
+pass in quick inet proto tcp from 100.64.0.0/10 to 100.64.0.0/10 port 29092 keep state
+block in quick inet proto tcp from any to 100.64.0.0/10 port 29092
+pass out quick inet6 from any to fd7a:115c:a1e0::/48
+pass in quick inet6 from fd7a:115c:a1e0::/48 to any
 pass out quick inet from any to { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10, 224.0.0.0/4, 255.255.255.255 }
 pass in  quick inet from { 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } to any
 pass out quick proto udp from any port 68 to any port 67

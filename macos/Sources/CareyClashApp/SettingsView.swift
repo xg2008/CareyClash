@@ -16,7 +16,7 @@ struct SettingsView: View {
                     .padding(.bottom, 6)
 
                 // Group 1: General, Appearance & System
-                GroupSectionHeader(title: "通用、外观与系统（v\(AppSettings.appVersion) \(AppSettings.editionTag)）", theme: theme)
+                GroupSectionHeader(title: "通用、外观与系统（\(vm.settings.versionLabel)）", theme: theme)
                 VStack(spacing: 0) {
                     actionRow(icon: "🌍", color: CCTheme.iosBlue, title: "语言 / Language", rightText: "\(I18n.getDisplayName(vm.settings.language)) ›", rightColor: theme.textSub, divider: true) {
                         vm.activeSheet = .language
@@ -32,7 +32,11 @@ struct SettingsView: View {
                                 vm.settings.themeMode = "light"
                                 vm.saveSettings()
                             }
-                            themeBtn(label: "黑夜", active: vm.isDark) {
+                            themeBtn(label: "透明", active: vm.settings.themeMode == "glass") {
+                                vm.settings.themeMode = "glass"
+                                vm.saveSettings()
+                            }
+                            themeBtn(label: "黑夜", active: vm.settings.themeMode == "dark") {
                                 vm.settings.themeMode = "dark"
                                 vm.saveSettings()
                             }
@@ -40,6 +44,11 @@ struct SettingsView: View {
                     }
                     .padding(.horizontal, 13).frame(height: 46)
                     Divider().background(theme.divider).padding(.leading, 49)
+
+                    toggleRow(icon: "🏙", color: CCTheme.indigo, title: "地区城市天际线剪影（按出口自动切换）", divider: true, isOn: Binding(
+                        get: { vm.settings.showCitySkyline },
+                        set: { v in vm.settings.showCitySkyline = v; vm.saveSettings() }
+                    ))
 
                     actionRow(icon: "↕", color: Color(red: 14/255, green: 165/255, blue: 233/255), title: "自定义节点地区排序", rightText: "\(vm.settings.nodePriorityOrder) ›", rightColor: theme.textSub, divider: true) {
                         vm.activeSheet = .nodePriority
@@ -80,12 +89,38 @@ struct SettingsView: View {
                         }
                     ))
 
-                    actionRow(icon: "⬆", color: Color(red: 59/255, green: 130/255, blue: 246/255), title: "立即检查更新（当前 v\(AppSettings.appVersion)）", rightText: "检查 ›", rightColor: CCTheme.iosBlue, divider: true) {
+                    actionRow(icon: "⬆", color: Color(red: 59/255, green: 130/255, blue: 246/255), title: "立即检查更新（当前 \(vm.settings.versionLabel)）", rightText: "检查 ›", rightColor: CCTheme.iosBlue, divider: true) {
                         vm.checkForUpdatesAsync(interactive: true)
                     }
 
                     actionRow(icon: "📜", color: Color(red: 100/255, green: 116/255, blue: 139/255), title: "免责声明", rightText: "查看 ›", rightColor: theme.textSub, divider: false) {
                         vm.activeSheet = .disclaimer
+                    }
+                }
+                .background(theme.card)
+                .cornerRadius(16)
+
+                // Group 1.5: AI Agent Control (v1.05 CLI / Local stdio MCP / Tailscale Remote HTTP MCP)
+                GroupSectionHeader(title: "AI 接管（CLI / MCP · 默认关闭）", theme: theme)
+                VStack(spacing: 0) {
+                    toggleRow(icon: "🤖", color: CCTheme.indigo, title: "本地 CLI / stdio MCP（本机 AI 接入）", divider: true, isOn: Binding(
+                        get: { vm.settings.agentLocalEnabled },
+                        set: { v in vm.settings.agentLocalEnabled = v; vm.saveSettings(); vm.refreshAgentControlState() }
+                    ))
+                    toggleRow(icon: "📡", color: CCTheme.teal, title: "Tailscale 远程 HTTP MCP（:29093）", divider: true, isOn: Binding(
+                        get: { vm.settings.agentRemoteEnabled },
+                        set: { v in vm.settings.agentRemoteEnabled = v; vm.saveSettings(); vm.refreshAgentControlState() }
+                    ))
+                    actionRow(
+                        icon: "🔐",
+                        color: CCTheme.emerald,
+                        title: "AI 权限租约、防风控硬锁与审计回滚",
+                        rightText: "\(AgentPermission.parse(vm.settings.agentLocalPermission).displayNameZh) ›",
+                        rightColor: CCTheme.iosBlue,
+                        divider: false
+                    ) {
+                        vm.refreshAgentControlState()
+                        vm.activeSheet = .agentControl
                     }
                 }
                 .background(theme.card)
@@ -106,7 +141,7 @@ struct SettingsView: View {
                         get: { vm.settings.moduleAiGoogle },
                         set: { v in vm.settings.moduleAiGoogle = v; vm.saveSettings(hotReloadIfRunning: true) }
                     ))
-                    toggleRow(icon: "🎬", color: CCTheme.amber, title: "视频与大流量下载走下载通道", divider: true, isOn: Binding(
+                    toggleRow(icon: "🎬", color: CCTheme.amber, title: "专用文件下载走下载通道", divider: true, isOn: Binding(
                         get: { vm.settings.moduleVideoAirport },
                         set: { v in vm.settings.moduleVideoAirport = v; vm.saveSettings(hotReloadIfRunning: true) }
                     ))

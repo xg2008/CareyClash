@@ -64,6 +64,7 @@ struct SheetOverlayContainer: View {
         case .nodePriority: return "自定义节点地区排序优先级"
         case .backupRestore: return "备份与恢复"
         case .disclaimer: return "免责声明"
+        case .agentControl: return "AI 接管（CLI / MCP）与审计回滚"
         }
     }
 
@@ -81,6 +82,7 @@ struct SheetOverlayContainer: View {
         case .nodePriority: NodePrioritySheetBody(vm: vm)
         case .backupRestore: BackupRestoreSheetBody(vm: vm)
         case .disclaimer: DisclaimerSheetBody(vm: vm)
+        case .agentControl: AgentControlSheetBody(vm: vm)
         }
     }
 }
@@ -288,8 +290,8 @@ private struct RulesSheetBody: View {
                 rows.append(RuleRow(domain: parts[1], target: parts[2], isCustom: true, rawLine: r))
             }
         }
-        let builtInAi = ["claude.ai", "gemini.google.com", "chatgpt.com", "openai.com", "antigravity.google", "cursor.com", "perplexity.ai", "grok.com", "github.com"]
-        let builtInDl = ["youtube.com", "netflix.com", "tiktok.com", "storage.googleapis.com", "docker.io", "steamcontent.com"]
+        let builtInAi = ["claude.ai", "gemini.google.com", "chatgpt.com", "openai.com", "antigravity.google", "cursor.com", "perplexity.ai", "grok.com", "github.com", "youtube.com", "netflix.com", "tiktok.com", "docker.io"]
+        let builtInDl = vm.settings.moduleVideoAirport ? ConfigBuilder.downloadHosts : []
         let builtInCn = ["baidu.com", "qq.com", "taobao.com", "bilibili.com", "jd.com", "feishu.cn"]
         for d in builtInAi where seen.insert(d).inserted { rows.append(RuleRow(domain: d, target: "{AI}", isCustom: false, rawLine: "")) }
         for d in builtInDl where seen.insert(d).inserted { rows.append(RuleRow(domain: d, target: "{PROXY}", isCustom: false, rawLine: "")) }
@@ -318,7 +320,7 @@ private struct ProxyModeSheetBody: View {
     var theme: CCTheme { CCTheme(dark: vm.isDark) }
 
     private let modes: [(key: String, title: String, desc: String)] = [
-        ("rule", "规则模式（推荐）", "AI 走纯净通道、视频下载走高速通道、国内直连"),
+        ("rule", "规则模式（推荐）", "外网默认走固定出口，专用下载可临时切换"),
         ("global", "全局模式", "全部流量统一经由当前选定代理节点发出"),
         ("direct", "直连模式", "暂停分流，所有网站直接走本地宽带")
     ]
@@ -371,7 +373,7 @@ private struct SubscriptionSheetBody: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 6) {
-                Text("下载代理通道订阅（视频 / 下载 / 常规流量）")
+                Text("下载代理通道订阅（专用文件下载）")
                     .font(.system(size: 11.2, weight: .semibold)).foregroundColor(theme.textSub)
                 TextEditor(text: $primaryUrl)
                     .font(.system(size: 11.5))
@@ -851,7 +853,7 @@ private struct DisclaimerSheetBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("CareyClash-Mac \(AppSettings.editionTag) v\(AppSettings.appVersion)")
+            Text("CareyClash-Mac \(vm.settings.versionLabel)")
                 .font(.system(size: 13.5, weight: .bold))
                 .foregroundColor(theme.textPrimary)
             Text("1. 本软件为基于 Mihomo (Clash Meta) 内核打造的轻量级 macOS 双通道代理配置与分流管理工具，不包含也不提供任何网络节点服务。")

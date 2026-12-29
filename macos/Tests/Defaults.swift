@@ -16,7 +16,7 @@ guard ProcessInfo.processInfo.environment["CAREYCLASH_DATA_DIR"]?.contains("/.bu
 }
 var settings = try decode("{}")
 check(settings.privateProfileEnabled == AppSettings.isPrivateEdition)
-check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.04 · 私有配置" : "v1.04 · 公开版"))
+check(settings.versionLabel == (AppSettings.isPrivateEdition ? "v1.05 · 私有配置" : "v1.05 · 公开版"))
 check(settings.defaultAiNode.isEmpty && settings.defaultDownloadNode.isEmpty)
 let legacy = try decode(#"{"DefaultTaiwanNode":"legacy","SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","UsQuotaExhaustedMonth":"2020-03"}"#)
 check(legacy.defaultDownloadNode == "legacy" && legacy.privateProfileEnabled)
@@ -25,7 +25,7 @@ check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":""}"#).defau
 check(try decode(#"{"DefaultTaiwanNode":"old","DefaultDownloadNode":"new"}"#).defaultTaiwanNode == "new")
 check(try decode(#"{"DefaultAiNode":"demo","PrivateProfileEnabled":false}"#).privateProfileEnabled == false)
 let windows = try decode(#"{"DefaultAiNode":"A","DefaultDownloadNode":"B","PrivateProfileEnabled":true,"SubscriptionUrl":"primary","GoogleLandingSubUrl":"secondary","GitHubRepo":"obsolete"}"#)
-check(windows.versionLabel == "v1.04 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
+check(windows.versionLabel == "v1.05 · 私有配置" && windows.gitHubRepo == "xg2008/CareyClash")
 check(SettingsStore.save(windows))
 check(SettingsStore.load() == windows)
 try #"{"defaultAiNode":"x","defaultTaiwanNode":"y","privateProfileEnabled":true,"subscriptionUrl":"z"}"#.write(toFile: AppPaths.settingsPath, atomically: true, encoding: .utf8)
@@ -143,4 +143,58 @@ recovery.switched(from: "TW 01", to: "TW 02", pin: "TW 01", at: 500)
 recovery.switched(from: "TW 02", to: "JP 01", pin: "TW 01", at: 560)
 check(recovery.origin == "TW 01")
 check(recovery.tick(current: "JP 01", pin: "JP 01", now: 800, manual: false, healthy: { _ in true }) == .wait && recovery.origin.isEmpty)
+
+// v1.05 Shared Unit Assertions (Skyline, Permissions/Leases, Sovereignty, Redaction, Snapshots, Upgrade Handoff, Route Explainer)
+check(!settings.agentLocalEnabled && !settings.agentRemoteEnabled && !settings.agentAllowAiNodeChange && settings.showCitySkyline)
+check(SkylineRegion.classify(nodeName: "🇸🇬 Carey-新加坡（主力）") == .sg)
+check(SkylineRegion.classify(nodeName: "🇯🇵日本高速04|BGP|CUCM") == .jp)
+check(SkylineRegion.classify(nodeName: "🇭🇰香港高速01") == .hk)
+check(SkylineRegion.classify(nodeName: "🇹🇼台湾台北") == .tw)
+check(SkylineRegion.classify(nodeName: "🇺🇸洛杉矶") == .us)
+check(SkylineRegion.classify(nodeName: "🇬🇧London-01") == .gb)
+check(SkylineRegion.classify(nodeName: "🇩🇪法兰克福") == .de)
+check(SkylineRegion.classify(nodeName: "🇰🇷首尔") == .kr)
+check(SkylineRegion.classify(nodeName: "🇸🇬 Singapore", connected: false) == .direct)
+
+let now = Date()
+let futureLease = AgentPermission.formatIsoDate(now.addingTimeInterval(1800))
+let pastLease = AgentPermission.formatIsoDate(now.addingTimeInterval(-60))
+check(AgentPermission.effective(configured: "proxy_control", leaseExpiresAt: futureLease, now: now) == (.proxyControl, false))
+check(AgentPermission.effective(configured: "proxy_control", leaseExpiresAt: pastLease, now: now) == (.readOnly, true))
+check(AgentPermission.effective(configured: "admin", leaseExpiresAt: "", now: now) == (.admin, false))
+
+check(SovereigntyRuleGuard.validateRule(matchType: "DOMAIN-SUFFIX", value: "t3coderelay.com", target: "REJECT")?.code == "sovereignty_protected")
+check(SovereigntyRuleGuard.validateRule(matchType: "IP-CIDR", value: "100.64.0.0/10", target: "CareyAI")?.code == "sovereignty_protected")
+check(SovereigntyRuleGuard.validateRule(matchType: "DOMAIN-SUFFIX", value: "tailscale.com", target: "DIRECT") == nil)
+check(SovereigntyRuleGuard.validateRule(matchType: "DOMAIN-SUFFIX", value: "example.org", target: "DIRECT") == nil)
+
+let fakeSubUrl = "https://" + "sub.example.invalid" + "/api/v1/client/subscribe" + "?token=dummy123"
+let redacted = AgentRedactor.redact("Bearer abcdefgh12345678 \(fakeSubUrl) trojan://pw@192.0.2.9:443#n")
+check(!redacted.contains("abcdefgh12345678") && !redacted.contains("dummy123") && !redacted.contains("pw@192.0.2.9"))
+
+settings.customAgentRules = [CustomAgentRule(id: "r1", matchType: "DOMAIN-SUFFIX", value: "openai.example.test", target: "DIRECT")]
+let withAgentRule = try render(flow)
+check(withAgentRule.contains("DOMAIN-SUFFIX,openai.example.test,DIRECT"))
+check(withAgentRule.range(of: "100.64.0.0/10,DIRECT")!.lowerBound < withAgentRule.range(of: "openai.example.test,DIRECT")!.lowerBound)
+
+let explainCustom = RouteExplainer.explain(host: "api.openai.example.test", ip: "", port: 443, process: "", settings: settings, activeRules: [], activeAiNode: "SG-1", activeDownloadNode: "JP-4")
+check((explainCustom["outbound"] as? String) == "DIRECT" && (explainCustom["source"] as? String) == "custom_agent_rule")
+let explainTs = RouteExplainer.explain(host: "foo.t3coderelay.com", ip: "", port: 443, process: "", settings: settings, activeRules: [], activeAiNode: "SG-1", activeDownloadNode: "JP-4")
+check((explainTs["outbound"] as? String) == "DIRECT" && (explainTs["source"] as? String) == "sovereignty")
+let explainDl = RouteExplainer.explain(host: "release-assets.githubusercontent.com", ip: "", port: 443, process: "", settings: settings, activeRules: [], activeAiNode: "SG-1", activeDownloadNode: "JP-4")
+check((explainDl["outbound"] as? String) == settings.primaryGroupName && (explainDl["resolvedNode"] as? String) == "JP-4")
+
+for i in 0..<23 {
+    _ = SnapshotStore.create(settings: settings, reason: "test-\(i)")
+    usleep(2000)
+}
+check(SnapshotStore.list(limit: 30).count == 20)
+
+let handoff = UpgradeHandoff(version: "1.05", createdAtUtc: AgentPermission.formatIsoDate(now), ttlSec: 120, preserveCore: true, mihomoPid: 4242, mihomoSha256: "abc123", controllerPort: 29090, tunActive: true, systemProxyActive: false, activeAiNode: "SG-1", activeDownloadNode: "JP-4", activeRelayNode: "HK-1")
+check(handoff.save() && UpgradeHandoff.load() == handoff && handoff.isFresh(now: now))
+let staleHandoff = UpgradeHandoff(version: "1.05", createdAtUtc: pastLease, ttlSec: 30, preserveCore: true, mihomoPid: 4242, mihomoSha256: "abc123")
+check(!staleHandoff.isFresh(now: now))
+UpgradeHandoff.clear()
+check(UpgradeHandoff.load() == nil)
+
 print("PASS \(count) checks, \(AppSettings.editionTag)")

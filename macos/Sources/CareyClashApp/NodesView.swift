@@ -5,6 +5,50 @@ struct NodesView: View {
     @ObservedObject var vm: AppViewModel
     var theme: CCTheme { CCTheme(dark: vm.isDark) }
 
+    @State private var showingDefaults = false
+    private var isAi: Bool { vm.nodeSubTab == 0 }
+    private var defaultName: String { isAi ? vm.settings.defaultAiNode : vm.settings.defaultDownloadNode }
+    private var choices: [ProxyNodeInfo] { vm.defaultCandidates(ai: isAi) }
+
+    private var defaultBar: some View {
+        HStack {
+            Text("\(isAi ? "默认 AI 节点" : "默认下载节点")：\(defaultName.isEmpty ? "未指定" : defaultName)")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+                .lineLimit(1).truncationMode(.middle).help(defaultName)
+            Spacer(minLength: 4)
+            Button("切换默认节点") { showingDefaults = true }
+                .controlSize(.small).fixedSize()
+                .disabled(choices.isEmpty || vm.switchingNode)
+                .popover(isPresented: $showingDefaults) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(isAi ? "选择默认 AI 节点" : "选择默认下载节点").font(.headline)
+                        ScrollView {
+                            LazyVStack(spacing: 0) {
+                                ForEach(choices) { node in
+                                    nodeRow(node: node, selected: node.name == defaultName,
+                                            accent: isAi ? theme.aiAccent : CCTheme.iosBlue,
+                                            tagPrefix: nil, subText: "", showDivider: true) {
+                                        let ai = isAi
+                                        showingDefaults = false
+                                        DispatchQueue.main.async {
+                                            vm.confirmDefaultNode(node.name, ai: ai)
+                                        }
+                                    }
+                                    .help(node.name)
+                                }
+                            }
+                        }
+                        .frame(width: 330, height: min(320, CGFloat(choices.count) * 47))
+                        Button("取消") { showingDefaults = false }.keyboardShortcut(.cancelAction)
+                    }
+                    .padding(12)
+                    .background(theme.card)
+                }
+        }
+        .padding(.horizontal, 4)
+    }
+
     var body: some View {
         VStack(spacing: 10) {
             // Header
@@ -50,6 +94,8 @@ struct NodesView: View {
             .background(theme.segTrack)
             .cornerRadius(13)
 
+            defaultBar
+
             // Node List Scroll
             ScrollView(showsIndicators: false) {
                 VStack(spacing: 0) {
@@ -84,42 +130,14 @@ struct NodesView: View {
     @ViewBuilder
     private var aiNodesContent: some View {
         let histDb = NodeHistoryStore.load()
-        let usExhausted = ConfigBuilder.isUsQuotaExhaustedThisMonth(vm.settings)
         let isSingleReuse = ConfigBuilder.isSingleSubscriptionReuseMode(vm.settings)
-        let realAiNodes = vm.aiNodes.filter { !$0.isGroup && $0.name != vm.activeGroup }
-
-        HStack {
-            Text("AI 代理通道（AI 工具纯净落地）")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(theme.aiAccent)
-            Spacer()
-            if AppSettings.isPrivateEdition {
-                Button {
-                    vm.toggleUsQuotaExhaustedMonth()
-                } label: {
-                    Text(usExhausted ? "恢复美国" : "标美国200G超额")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(usExhausted ? .white : theme.aiAccent)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(usExhausted ? CCTheme.amber : theme.card)
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(theme.aiAccent.opacity(0.35), lineWidth: 1))
-                        .cornerRadius(10)
-                }
-                .buttonStyle(.plain)
-                .help("当月配额用尽后一键切换备选节点，次月 1 号开机自动回切")
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 6)
+        let realAiNodes = choices
 
         VStack(spacing: 0) {
             // Top hint strip
             Text(isSingleReuse
                  ? "单订阅双通道复用模式 · 已自动关闭链式防自环，可独立锁定 AI 节点"
-                 : (usExhausted
-                    ? "本月美国配额已标超额 · 当前优先新加坡落地（次月 1 号自动切回美国）"
-                    : "AI 纯净落地通道 · 支持自由选择任意节点锁定"))
+                 : "点击节点临时切换，使用上方「切换默认节点」保存偏好")
                 .font(.system(size: 10.6, weight: .semibold))
                 .foregroundColor(vm.isDark ? Color(red: 199/255, green: 210/255, blue: 254/255) : Color(red: 67/255, green: 56/255, blue: 202/255))
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -152,19 +170,7 @@ struct NodesView: View {
                 .padding(20)
             } else {
                 ForEach(Array(realAiNodes.enumerated()), id: \.element.id) { idx, n in
-                    let roleTag: String = {
-                        if isSingleReuse {
-                            if NodeScorer.isUsNode(n.name) { return "美国·AI复用" }
-                            if NodeScorer.isSingaporeNode(n.name) { return "新加坡·AI复用" }
-                            if NodeScorer.isJapanNode(n.name) { return "日本·AI复用" }
-                            return "AI复用"
-                        } else {
-                            if NodeScorer.isUsNode(n.name) { return usExhausted ? "美国·本月超额" : "美国·主用" }
-                            if NodeScorer.isSingaporeNode(n.name) { return usExhausted ? "新加坡·当前" : "新加坡·冷备" }
-                            if NodeScorer.isJapanNode(n.name) { return "日本·冷备" }
-                            return "AI通道"
-                        }
-                    }()
+                    let roleTag = isSingleReuse ? "AI复用" : "AI通道"
                     let st = NodeHistoryStore.getTenDayStats(histDb, nodeName: n.name)
                     nodeRow(
                         node: n,
@@ -212,49 +218,7 @@ struct NodesView: View {
     @ViewBuilder
     private var downloadNodesContent: some View {
         let histDb = NodeHistoryStore.load()
-        let defaultTw = vm.getEffectiveDefaultTaiwanNode()
-
-        if !defaultTw.isEmpty {
-            HStack {
-                Text("★ 首选节点 · 下载代理通道（可自由设置）")
-                    .font(.system(size: 11.2, weight: .semibold))
-                    .foregroundColor(theme.textSub)
-                Spacer()
-                Button {
-                    vm.setCurrentAsPreferredNode()
-                } label: {
-                    Text("设当前为首选")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 3)
-                        .background(theme.card)
-                        .cornerRadius(9)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 6)
-
-            let twDelay = vm.nodes.first(where: { $0.name == defaultTw })?.delay ?? -1
-            let twStats = NodeHistoryStore.getTenDayStats(histDb, nodeName: defaultTw)
-            let twSub = twStats.label.isEmpty ? "默认固定配置 · 点此一键切回" : "默认固定 · \(twStats.label)"
-
-            nodeRow(
-                node: ProxyNodeInfo(name: defaultTw, delay: twDelay),
-                selected: defaultTw == vm.currentNode,
-                accent: CCTheme.iosBlue,
-                tagPrefix: "首选节点",
-                subText: twSub,
-                showDivider: false
-            ) {
-                vm.selectNode(defaultTw)
-            }
-            .background(theme.card)
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(CCTheme.emerald.opacity(0.4), lineWidth: 1))
-            .cornerRadius(16)
-        }
-
+        let defaultTw = vm.settings.defaultDownloadNode
         let top5 = !vm.pinnedTop5.isEmpty
             ? vm.pinnedTop5
             : NodeScorer.buildTop5FromNodes(vm.nodes, excludeDefaultTaiwanNode: defaultTw, priorityOrder: vm.settings.nodePriorityOrder)
@@ -282,9 +246,9 @@ struct NodesView: View {
         }
 
         GroupSectionHeader(title: "全部下载代理通道节点", theme: theme)
-        let remaining = vm.nodes.filter { !NodeScorer.isInfoNode($0.name) && $0.name != defaultTw }
+        let remaining = choices
         VStack(spacing: 0) {
-            if remaining.isEmpty && defaultTw.isEmpty {
+            if remaining.isEmpty {
                 Text("暂无节点。请点击右上角「增加订阅」导入订阅链接或本地 YAML。")
                     .font(.system(size: 12))
                     .foregroundColor(theme.textSub)
@@ -343,6 +307,15 @@ struct NodesView: View {
                     }
 
                     Spacer(minLength: 4)
+
+                    if node.name == defaultName {
+                        Text("★ 默认")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(CCTheme.emerald)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(CCTheme.emerald.opacity(0.13))
+                            .cornerRadius(6).fixedSize()
+                    }
 
                     let delayStr = node.delay > 0 ? "\(node.delay) ms" : (node.delay == 0 ? "超时" : "--")
                     let delayCol: Color = node.delay > 0

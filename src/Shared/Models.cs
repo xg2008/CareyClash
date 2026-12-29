@@ -1,17 +1,17 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.04")]
+[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.05")]
 
 namespace CareyClash.Shared
 {
-    public class AppSettings
+    public partial class AppSettings
     {
-        public const string AppVersion = "1.04";
+        public const string AppVersion = "1.05";
         public const string EditionTag = "公开版";
         public const string DefaultBuiltInSubUrl = "";
         public const string DefaultGoogleSubUrl = "";
@@ -71,6 +71,8 @@ namespace CareyClash.Shared
         public bool ServerAlwaysOnMode { get; set; }
         public bool SovereigntyGuardEnabled { get; set; }
 
+        internal Dictionary<string, object> SavedValues;
+        public int DnsPort { get; set; }
         public int MixedPort { get; set; }
         public int ControllerPort { get; set; }
         public int ServicePort { get; set; }
@@ -86,6 +88,7 @@ namespace CareyClash.Shared
 
         public AppSettings()
         {
+            AgentDefaults();
             SubscriptionUrl = DefaultBuiltInSubUrl;
             SubscriptionName = "AI + 下载双代理通道";
             GoogleLandingSubUrl = DefaultGoogleSubUrl;
@@ -121,7 +124,7 @@ namespace CareyClash.Shared
             ThemeMode = "glass";
             GlassDefaultApplied = true;
             AutoUpdateEnabled = true;
-            GitHubRepo = "";
+            GitHubRepo = IsPrivateEdition ? "" : "xg2008/CareyClash";
             NodePriorityOrder = "HK,JP,SG,TW,US,GB,DE,KR";
 
             EnableHighAvailRelay = true;
@@ -131,6 +134,7 @@ namespace CareyClash.Shared
             ServerAlwaysOnMode = false;
             SovereigntyGuardEnabled = true;
 
+            DnsPort = 1053;
             MixedPort = 27890;
             ControllerPort = 29090;
             ServicePort = 29091;
@@ -415,6 +419,7 @@ namespace CareyClash.Shared
                         var obj = ser.Deserialize<AppSettings>(json);
                         if (obj != null)
                         {
+                            if (obj.CustomAgentRules == null) obj.CustomAgentRules = new List<CustomAgentRule>();
                             if (obj.CustomSingleNodes == null) obj.CustomSingleNodes = new List<string>();
                             if (obj.CustomRules == null) obj.CustomRules = new List<string>();
                             if (string.IsNullOrEmpty(obj.SubscriptionUrl)) obj.SubscriptionUrl = AppSettings.DefaultBuiltInSubUrl;
@@ -425,19 +430,18 @@ namespace CareyClash.Shared
                             if (obj.ControllerPort <= 0) obj.ControllerPort = 29090;
                             if (obj.ServicePort <= 0) obj.ServicePort = 29091;
                             if (obj.EmergencyPort <= 0) obj.EmergencyPort = 29092;
-                            if (string.IsNullOrWhiteSpace(obj.ControllerSecret) || !ser.Deserialize<Dictionary<string, object>>(json).ContainsKey("ControllerSecret"))
+                            if (string.IsNullOrWhiteSpace(obj.ControllerSecret) || !new HashSet<string>(ser.Deserialize<Dictionary<string, object>>(json).Keys,StringComparer.OrdinalIgnoreCase).Contains("ControllerSecret"))
                             {
                                 obj.ControllerSecret = Guid.NewGuid().ToString("N");
                                 Save(obj);
                             }
                             if (string.IsNullOrEmpty(obj.Mode)) obj.Mode = "rule";
                             if (string.IsNullOrEmpty(obj.PrimaryGroupName)) obj.PrimaryGroupName = "CareyProxy";
-                            obj.PrivateProfileEnabled = false;
-                            obj.LockTaiwanDefault = false;
+
                             if (string.IsNullOrWhiteSpace(obj.DefaultAiNode)) obj.DefaultAiNode = "";
                             if (string.IsNullOrWhiteSpace(obj.DefaultDownloadNode))
                                 obj.DefaultDownloadNode = obj.DefaultTaiwanNode ?? "";
-                            obj.DefaultTaiwanNode = obj.DefaultDownloadNode;
+                            if (String.IsNullOrEmpty(obj.DefaultTaiwanNode)) obj.DefaultTaiwanNode = obj.DefaultDownloadNode;
                             if (obj.TrustedWifiSsids == null) obj.TrustedWifiSsids = "";
                             if (string.IsNullOrEmpty(obj.TestTargetMode)) obj.TestTargetMode = "cloudflare";
                             if (obj.UsQuotaExhaustedMonth == null) obj.UsQuotaExhaustedMonth = "";
@@ -448,6 +452,7 @@ namespace CareyClash.Shared
                                 obj.GlassDefaultApplied = true;
                             }
                             if (string.IsNullOrWhiteSpace(obj.ThemeMode)) obj.ThemeMode = "glass";
+                            obj.SavedValues=ser.Deserialize<Dictionary<string,object>>(ser.Serialize(obj));
                             return obj;
                         }
                     }
@@ -493,12 +498,34 @@ namespace CareyClash.Shared
             }
         }
 
+        static FileStream WriteLock()
+        {
+            for(int i=0;;i++){
+                try{return File.Open(AppPaths.SettingsPath+".lock",FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.None);}
+                catch(IOException){if(i>=100)throw;System.Threading.Thread.Sleep(20);}
+            }
+        }
+
         public static void Save(AppSettings settings)
         {
             lock (FileLock)
+            using (WriteLock())
             {
                 var ser = new JavaScriptSerializer();
-                string json = ser.Serialize(settings);
+                var values = ser.Deserialize<Dictionary<string, object>>(ser.Serialize(settings));
+                if (File.Exists(AppPaths.SettingsPath))
+                {
+                    var previous = ser.Deserialize<Dictionary<string, object>>(File.ReadAllText(AppPaths.SettingsPath));
+                    var known = new HashSet<string>(values.Keys, StringComparer.OrdinalIgnoreCase);
+                    // A stale tray window must never re-grant revoked leases or erase newer agent rules.
+                    var baseline=settings.SavedValues;
+                    foreach (var item in previous) {
+                        if (!known.Contains(item.Key)) values[item.Key] = item.Value;
+                        else if(baseline!=null && baseline.ContainsKey(item.Key) &&
+                            ser.Serialize(baseline[item.Key])==ser.Serialize(values[item.Key]))values[item.Key]=item.Value;
+                    }
+                }
+                string json = ser.Serialize(values);
                 // Readers in the service and the UI must see either the old or the new complete JSON.
                 string path = AppPaths.SettingsPath;
                 string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -507,6 +534,10 @@ namespace CareyClash.Shared
                     File.WriteAllText(temp, json, System.Text.Encoding.UTF8);
                     if (File.Exists(path)) File.Replace(temp, path, null);
                     else File.Move(temp, path);
+                    var merged=ser.Deserialize<AppSettings>(json);
+                    foreach(var prop in typeof(AppSettings).GetProperties())
+                        if(prop.CanWrite)prop.SetValue(settings,prop.GetValue(merged,null),null);
+                    settings.SavedValues=values;
                 }
                 finally { if (File.Exists(temp)) File.Delete(temp); }
             }

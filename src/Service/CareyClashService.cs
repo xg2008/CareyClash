@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -63,7 +63,7 @@ namespace CareyClash.Service
         }
     }
 
-    public class CareyClashDaemon : ServiceBase
+    public partial class CareyClashDaemon : ServiceBase
     {
         private readonly object _coreLock = new object();
         private Process _coreProcess;
@@ -171,6 +171,9 @@ namespace CareyClash.Service
             NetworkChange.NetworkAddressChanged += OnNetworkChanged;
             NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
 
+            agentTimer=new Timer(delegate{
+                try{SyncAgent();}catch{Log("Agent listener configuration failed");}
+            },null,0,5000);
             StartHttpServer();
             EnsureEmergencyListenerBound();
 
@@ -179,14 +182,21 @@ namespace CareyClash.Service
                 try
                 {
                     var settings = SettingsStore.Load();
+                    var handoff=UpgradeHandoff.Read(AppPaths.DataDir);
+                    if(Adopt(settings,handoff) || _stopping)return;
                     string previousGroup = settings.PrimaryGroupName, previousAi = settings.AiSelectedNode;
-                    ConfigBuilder.EnsureBuiltInSubscription(settings);
+                    if(handoff==null || !File.Exists(AppPaths.RuntimeConfigPath))ConfigBuilder.EnsureBuiltInSubscription(settings);
                     if (previousGroup != settings.PrimaryGroupName || previousAi != settings.AiSelectedNode) SettingsStore.Save(settings);
                     if (File.Exists(AppPaths.CoreExePath))
                     {
                         _shouldRunCore = true;
                         StartCoreInternal(settings);
                         WaitForControllerReady(settings, 8000);
+                        if(handoff!=null){
+                            RestoreSelections(settings,handoff.activeAiNode,handoff.activeDownloadNode,handoff.activeRelayNode);
+                            File.Delete(Path.Combine(AppPaths.DataDir,"upgrade_handoff.json"));
+                            return;
+                        }
                         if (settings.SovereigntyGuardEnabled && settings.TunEnabled) EnsureTunInterfaceMetric(true);
                         EnsureDefaultDownloadNodeSelected(settings);
                         EnsureDefaultAiNodeSelected(settings);
@@ -220,9 +230,11 @@ namespace CareyClash.Service
             if (_watchdogTimer != null) { _watchdogTimer.Dispose(); _watchdogTimer = null; }
             if (_habitTimer != null) { _habitTimer.Dispose(); _habitTimer = null; }
 
+            if(agentTimer!=null)agentTimer.Dispose();
+            CloseRemote();
             StopEmergencyHttpServer();
             StopHttpServer();
-            StopCoreInternal();
+            if(!Preserve())StopCoreInternal();
         }
 
         protected override bool OnPowerEvent(PowerBroadcastStatus powerStatus)
@@ -830,7 +842,7 @@ namespace CareyClash.Service
 
         private void OnSovereigntyTick(object state)
         {
-            if (_stopping || !_shouldRunCore) return;
+            if (_stopping || !_shouldRunCore || UpgradeHandoff.Read(AppPaths.DataDir)!=null) return;
             if (Interlocked.CompareExchange(ref _sovereigntyTickBusy, 1, 0) != 0) return;
             try
             {
@@ -1168,6 +1180,7 @@ namespace CareyClash.Service
         {
             var req = (HttpWebRequest)WebRequest.Create(BuildLoopbackUri(port, pathAndQuery));
             req.Method = method;
+            req.AllowAutoRedirect = false;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
             req.Proxy = null;
@@ -1812,6 +1825,7 @@ namespace CareyClash.Service
                 string path = (ctx.Request.Url.AbsolutePath ?? "/").TrimEnd('/').ToLowerInvariant();
                 var settings = SettingsStore.Load();
 
+                if(LocalAgent(ctx,path))return;
                 if (path == "" || path == "/status")
                 {
                     var st = new DaemonStatus();

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -424,6 +424,7 @@ namespace CareyClash.Shared
             var bootstrap = new StringBuilder(BuildHeaderYaml(settings));
             bootstrap.Append("proxies: []\nproxy-groups:\n  - name: CareyProxy\n    type: select\n    proxies:\n      - REJECT\nrules:\n");
             AppendDirectRules(bootstrap);
+            AppendAgentRules(bootstrap,settings,"CareyProxy");
             string minimal = bootstrap.ToString() +
                 "  - MATCH,REJECT\n";
             File.WriteAllText(AppPaths.RuntimeConfigPath, minimal, Encoding.UTF8);
@@ -768,6 +769,7 @@ namespace CareyClash.Shared
         private static void AppendInjectedRules(StringBuilder sb, AppSettings settings, string primaryGroup, string aiGroup)
         {
             AppendDirectRules(sb);
+            AppendAgentRules(sb, settings, primaryGroup);
             // 0. Block QUIC UDP 443 to prevent airport UDP blackhole
             if (settings.BlockQuic) sb.AppendLine("  - AND,((NETWORK,UDP),(DST-PORT,443)),REJECT");
 
@@ -851,6 +853,21 @@ namespace CareyClash.Shared
                 };
                 foreach (string d in cnDomains) sb.AppendLine("  - DOMAIN-SUFFIX," + d + ",DIRECT");
             }
+        }
+
+        public static string Policy(AppSettings settings)
+        {
+            var rules = new StringBuilder();
+            AppendInjectedRules(rules, settings, settings.PrimaryGroupName, settings.AiGroupName);
+            if (settings.ModuleCnDirect) rules.AppendLine("  - GEOIP,CN,DIRECT");
+            return rules.AppendLine("  - MATCH,CareyAI").ToString();
+        }
+
+        private static void AppendAgentRules(StringBuilder sb, AppSettings settings, string group)
+        {
+            foreach (var r in settings.CustomAgentRules)
+                if (r != null && r.enabled && r.Validate() == null)
+                    sb.AppendLine("  - " + r.matchType + "," + r.value + "," + (r.target == "DOWNLOAD" ? group : r.target));
         }
 
         private static void AppendDirectRules(StringBuilder sb)
@@ -1025,7 +1042,7 @@ namespace CareyClash.Shared
             sb.AppendLine("dns:");
             sb.AppendLine("  enable: true");
             sb.AppendLine("  ipv6: false");
-            sb.AppendLine("  listen: 127.0.0.1:1053");
+            sb.AppendLine("  listen: 127.0.0.1:" + (settings.DnsPort>0 ? settings.DnsPort : 1053));
             sb.AppendLine("  respect-rules: true");
             sb.AppendLine("  enhanced-mode: fake-ip");
             sb.AppendLine("  fake-ip-range: 198.18.0.1/16");

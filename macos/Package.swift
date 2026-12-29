@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .library(name: "CareyClashShared", targets: ["CareyClashShared"]),
         .executable(name: "CareyClashDaemon", targets: ["CareyClashDaemon"]),
+        .executable(name: "careyclash-cli", targets: ["CareyClashCli"]),
         .executable(name: "CareyClash", targets: ["CareyClashApp"])
     ],
     targets: [
@@ -20,6 +21,11 @@ let package = Package(
             name: "CareyClashDaemon",
             dependencies: ["CareyClashShared"],
             path: "Sources/CareyClashDaemon"
+        ),
+        .executableTarget(
+            name: "CareyClashCli",
+            dependencies: ["CareyClashShared"],
+            path: "Sources/CareyClashCli"
         ),
         .executableTarget(
             name: "CareyClashApp",

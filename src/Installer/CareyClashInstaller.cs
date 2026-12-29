@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
@@ -13,27 +13,31 @@ using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.04")]
+[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.05")]
 
 namespace CareyClash.Installer
 {
     public class InstallerApp : Application
     {
         [STAThread]
-        public static void Main()
+        public static void Main(string[] args)
         {
+            if(Array.IndexOf(args,"--silent-upgrade")>=0){Environment.ExitCode=InstallerWindow.Silent(args);return;}
             var app = new InstallerApp();
             app.Run(new InstallerWindow());
         }
     }
 
-    public class InstallerWindow : Window
+    public partial class InstallerWindow : Window
     {
-        private const string AppVersion = "1.04";
+        private const string AppVersion = "1.05";
         private const string EditionTag = "公开版";
+        private ToggleButton _preserve,_addPath;
 
         private TextBox _txtPath;
         private ToggleButton _tglDesktopShortcut;
@@ -45,6 +49,7 @@ namespace CareyClash.Installer
         private TextBlock _txtPercent;
         private Border _btnMain;
         private TextBlock _txtBtnMain;
+        private bool _upgrading;
         private bool _installing = false;
         private bool _installed = false;
         private string _installedExePath = "";
@@ -252,7 +257,7 @@ namespace CareyClash.Installer
             string defaultDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "CareyClash");
             _txtPath = new TextBox
             {
-                Text = defaultDir,
+                Text = Registered() ?? defaultDir,
                 Height = 32,
                 FontSize = 12,
                 Padding = new Thickness(8, 5, 8, 5),
@@ -306,7 +311,11 @@ namespace CareyClash.Installer
 
             optStack.Children.Add(CreateOptionRow("创建桌面快捷方式", _tglDesktopShortcut, true));
             optStack.Children.Add(CreateOptionRow("安装 Windows 后台守护服务（开机优先防断流）", _tglService, true));
-            optStack.Children.Add(CreateOptionRow("开机静默自启到系统托盘", _tglAutoStart, false));
+            optStack.Children.Add(CreateOptionRow("开机静默自启到系统托盘", _tglAutoStart, true));
+            _preserve=new ToggleButton { Style=tglStyle, IsChecked=true };
+            _addPath=new ToggleButton { Style=tglStyle, IsChecked=false };
+            optStack.Children.Add(CreateOptionRow("无感热升级（保持外网与远程连接不断线）", _preserve,true));
+            optStack.Children.Add(CreateOptionRow("将 careyclash-cli 添加到用户 PATH",_addPath,false));
             mainStack.Children.Add(optCard);
 
             // Progress Area
@@ -361,6 +370,7 @@ namespace CareyClash.Installer
                         Process.Start(new ProcessStartInfo
                         {
                             FileName = _installedExePath,
+                            Arguments = _upgrading ? "--upgraded" : "",
                             WorkingDirectory = Path.GetDirectoryName(_installedExePath),
                             UseShellExecute = true
                         });
@@ -378,8 +388,10 @@ namespace CareyClash.Installer
                 return;
             }
 
+            _upgrading=Registered()!=null;
             bool makeShortcut = _tglDesktopShortcut.IsChecked == true;
             bool installSvc = _tglService.IsChecked == true;
+            bool preserve=_preserve.IsChecked==true,addPath=_addPath.IsChecked==true;
             bool autoStart = _tglAutoStart.IsChecked == true;
 
             _installing = true;
@@ -390,19 +402,8 @@ namespace CareyClash.Installer
             {
                 try
                 {
-                    SetProgress(10, "正在停止旧版进程与后台服务...");
-                    StopExistingProcesses();
-
-                    SetProgress(35, "正在解压 CareyClash 核心程序与双通道组件...");
-                    Directory.CreateDirectory(targetDir);
-                    string dataDir = Path.Combine(targetDir, "data");
-                    Directory.CreateDirectory(dataDir);
-                    Directory.CreateDirectory(Path.Combine(targetDir, "core"));
-                    Directory.CreateDirectory(Path.Combine(targetDir, "assets"));
-                    Directory.CreateDirectory(Path.Combine(targetDir, "scripts"));
-
-                    ExtractPayloadZip(targetDir);
-                    GrantDataDirUserWriteAccess(dataDir);
+                    SetProgress(10,"正在校验程序并准备升级...");
+                    Install(targetDir,preserve,installSvc,addPath);
 
                     string exePath = Path.Combine(targetDir, "CareyClash.exe");
                     string icoPath = Path.Combine(targetDir, "assets", "careyclash.ico");
@@ -430,17 +431,6 @@ namespace CareyClash.Installer
 
                     RegisterUninstallEntry(targetDir, exePath, icoPath);
 
-                    if (installSvc)
-                    {
-                        SetProgress(84, "正在安装并启动 Windows 后台守护服务...");
-                        string svcScript = Path.Combine(targetDir, "scripts", "install_service.ps1");
-                        if (File.Exists(svcScript))
-                        {
-                            RunPowerShellQuiet("-NoProfile -ExecutionPolicy Bypass -File \"" + svcScript + "\" -Action install");
-                        }
-                    }
-                    GrantDataDirUserWriteAccess(dataDir);
-
                     _installedExePath = exePath;
                     _installed = true;
                     _installing = false;
@@ -451,6 +441,7 @@ namespace CareyClash.Installer
                         _btnMain.Background = new SolidColorBrush(ColEmerald);
                         _btnMain.Opacity = 1.0;
                         _txtBtnMain.Text = "立即启动 CareyClash";
+                        if(_upgrading)OnPrimaryButtonClicked();
                     }));
                 }
                 catch (Exception ex)
@@ -480,38 +471,17 @@ namespace CareyClash.Installer
 
         private static void GrantDataDirUserWriteAccess(string dataDir)
         {
-            try
-            {
-                if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir);
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "icacls.exe",
-                    Arguments = "\"" + dataDir + "\" /grant *S-1-5-32-545:(OI)(CI)M /T /C /Q",
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                using (var p = Process.Start(psi))
-                {
-                    if (p != null) p.WaitForExit(8000);
-                }
-            }
-            catch { }
-        }
-
-        private static void StopExistingProcesses()
-        {
-            try
-            {
-                foreach (var p in Process.GetProcessesByName("CareyClash")) { try { p.Kill(); p.WaitForExit(2000); } catch { } }
-            }
-            catch { }
-            RunPowerShellQuiet("-NoProfile -Command \"Stop-Service -Name CareyClashService -Force -ErrorAction SilentlyContinue\"");
-            try
-            {
-                foreach (var p in Process.GetProcessesByName("mihomo")) { try { p.Kill(); p.WaitForExit(1500); } catch { } }
-            }
-            catch { }
-            Thread.Sleep(400);
+            // v1.04 explicitly granted Users modify on all descendants. Remove those grants
+            // before issuing the per-install CLI credential or writing any snapshots.
+            var acl=new DirectorySecurity();
+            acl.SetAccessRuleProtection(true,false);
+            foreach(var sid in new[]{new SecurityIdentifier("S-1-5-18"),new SecurityIdentifier("S-1-5-32-544"),WindowsIdentity.GetCurrent().User})
+                acl.AddAccessRule(new FileSystemAccessRule(sid,sid.Equals(WindowsIdentity.GetCurrent().User)?FileSystemRights.Modify:FileSystemRights.FullControl,
+                    InheritanceFlags.ContainerInherit|InheritanceFlags.ObjectInherit,PropagationFlags.None,AccessControlType.Allow));
+            Directory.SetAccessControl(dataDir,acl);
+            var psi=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"icacls.exe"),
+                "\""+dataDir+"\" /remove:g *S-1-5-32-545 /T /C /Q"){UseShellExecute=false,CreateNoWindow=true};
+            using(var p=Process.Start(psi))if(!p.WaitForExit(15000)||p.ExitCode!=0)throw new IOException("无法保护本地数据目录。");
         }
 
         private static ImageSource LoadEmbeddedAppIcon()
@@ -561,6 +531,7 @@ namespace CareyClash.Installer
                     {
                         if (string.IsNullOrEmpty(entry.Name)) continue;
                         string destPath = Path.Combine(targetDir, entry.FullName.Replace('/', '\\'));
+                        if(!Path.GetFullPath(destPath).StartsWith(Path.GetFullPath(targetDir)+"\\",StringComparison.OrdinalIgnoreCase))throw new IOException("Invalid payload path");
                         if (string.Equals(Path.GetFullPath(destPath), Path.GetFullPath(Path.Combine(targetDir, "data", "settings.json")), StringComparison.OrdinalIgnoreCase))
                             continue;
                         string dir = Path.GetDirectoryName(destPath);
@@ -569,6 +540,13 @@ namespace CareyClash.Installer
                     }
                 }
             }
+        }
+
+        private static void RunPowerShellQuiet(string args)
+        {
+            var psi=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe"),args)
+                {UseShellExecute=false,CreateNoWindow=true};
+            using(var p=Process.Start(psi))p.WaitForExit(15000);
         }
 
         private static void CreateShortcut(string lnkPath, string targetExe, string workDir, string iconPath)
@@ -597,22 +575,6 @@ namespace CareyClash.Installer
                         key.SetValue("UninstallString", "powershell -NoProfile -ExecutionPolicy Bypass -Command \"Stop-Service CareyClashService -Force -EA SilentlyContinue; sc.exe delete CareyClashService; Remove-Item '" + installDir.Replace("'", "''") + "' -Recurse -Force\"");
                     }
                 }
-            }
-            catch { }
-        }
-
-        private static void RunPowerShellQuiet(string args)
-        {
-            try
-            {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = args,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                using (var p = Process.Start(psi)) { p.WaitForExit(15000); }
             }
             catch { }
         }

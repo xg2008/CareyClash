@@ -1,14 +1,18 @@
-# CareyClash · Windows v1.04 公开版
+# CareyClash · Windows v1.05 公开版
 
 **CareyClash** 是一款跨端（Windows / macOS / Android）轻量级双通道代理客户端，基于 Mihomo (Clash Meta) 内核打造，专为重度 AI 工具使用者（Claude、ChatGPT、Gemini、Cursor、Codex、Antigravity 等）与日常高速上网零泄露分流而设计。
 
-## Windows v1.04
+## Windows v1.05
+
+设置中的「AI 接管」默认关闭。本机 CLI 和远程 MCP 独立授权，可选择 30 分钟、2 小时或常驻。写入前先加上 `--dry-run` 预览，使用 `careyclash-cli rollback list` 查看快照。固定出口另有独立开关。远程 MCP 只接受回环和已验证的 Tailscale 连接。请像保管密码一样保管复制的远程 MCP 配置。
+
+安装程序默认尝试保留内核。支持交接的版本在内核文件相同时可复用运行中的进程。从旧版升级或更换内核时会短暂重启。
 
 规则模式下，外网默认使用 CareyAI。首次导入优先固定新加坡节点。没有新加坡节点或已锁定的节点缺失时，固定通道会阻断，请手动指定可用出口。公开版不含订阅或预设服务器。
 
 CareyRelay 每 20 秒检查中转，依次使用香港、日本、新加坡和台湾。下载组仅使用香港、日本和新加坡节点，优先在同地区避险。每 60 秒探测一次原节点，冷静期满 3 分钟且连续成功 3 次才自动切回。可在首页手动重试。
 
-CareyDesk 透明主题支持实时模糊，面板与工作区相隔 10 像素。Tailscale 和 t3coderelay.com 优先直连。应急端口 29092 仅供经认证的回环和 Tailscale 连接使用。公开版不预置更新仓库，检查更新前可在本地设置文件中填写 GitHubRepo。
+CareyDesk 透明主题支持实时模糊，面板与工作区相隔 10 像素。Tailscale 和 t3coderelay.com 优先直连。应急端口 29092 仅供经认证的回环和 Tailscale 连接使用。公开版默认检查 xg2008/CareyClash 的发布页。仅当安装包的 SHA-256 与发布记录一致时才启动升级。
 
 ## 跨端功能
 

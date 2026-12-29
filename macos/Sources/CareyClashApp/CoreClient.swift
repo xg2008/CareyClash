@@ -97,6 +97,29 @@ final class CoreClient {
         _ = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/dismiss_alert", body: "{}", secret: nil, timeoutSec: 2.0)
     }
 
+    func fetchAgentMeta(_ settings: AppSettings) -> [String: Any]? {
+        guard let data = httpRequestData(method: "GET", urlStr: "http://127.0.0.1:\(settings.servicePort)/agent/meta", body: nil, secret: nil, timeoutSec: 2.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func rotateAgentToken(_ settings: AppSettings, scope: String = "remote") -> [String: Any]? {
+        let body = "{\"scope\":\"\(scope)\"}"
+        guard let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/agent/rotate_token", body: body, secret: nil, timeoutSec: 3.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    func applyRootSeamlessUpgrade(_ settings: AppSettings, stagedAppPath: String) -> (Bool, String) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: ["stagedAppPath": stagedAppPath]),
+              let body = String(data: payload, encoding: .utf8),
+              let data = httpRequestData(method: "POST", urlStr: "http://127.0.0.1:\(settings.servicePort)/apply_upgrade", body: body, secret: nil, timeoutSec: 5.0),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return (false, "守护服务未响应")
+        }
+        return ((obj["ok"] as? Bool) ?? false, (obj["message"] as? String) ?? "")
+    }
+
     func startCore(_ settings: inout AppSettings) throws {
         if settings.disableSystemProxy { disableMacSystemProxy() }
         if !FileManager.default.fileExists(atPath: AppPaths.runtimeConfigPath) {

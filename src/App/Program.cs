@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Threading;
 using System.Windows;
 
@@ -11,7 +11,7 @@ namespace CareyClash.App
         {
             bool silent = Array.Exists(args, a => string.Equals(a, "--silent", StringComparison.OrdinalIgnoreCase));
             bool first;
-            using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, "CareyClash_Toggle_V104"))
+            using (var toggle = new EventWaitHandle(false, EventResetMode.AutoReset, "CareyClash_Toggle_V105"))
             using (var mutex = new Mutex(true, "CareyClash_SingleInstance_Mutex_V2", out first))
             {
                 if (!first)

@@ -11,10 +11,12 @@ final class DaemonServer {
 
     let endpoint: EmergencyEndpoint?
     private let token: String
+    private let isRemoteMcp: Bool
 
-    init(engine: DaemonEngine, port: Int, endpoint: EmergencyEndpoint? = nil, token: String = "") {
+    init(engine: DaemonEngine, port: Int, endpoint: EmergencyEndpoint? = nil, token: String = "", isRemoteMcp: Bool = false) {
         self.endpoint = endpoint
         self.token = token
+        self.isRemoteMcp = isRemoteMcp
         self.engine = engine
         self.port = UInt16(clamping: port)
     }
@@ -91,7 +93,11 @@ final class DaemonServer {
             acceptQueue.async { [weak self] in
                 guard let self else { close(clientFd); return }
                 if let endpoint = self.endpoint {
-                    self.handleEmergency(clientFd, source: source, endpoint: endpoint)
+                    if self.isRemoteMcp {
+                        self.handleRemoteMcp(clientFd, source: source, endpoint: endpoint)
+                    } else {
+                        self.handleEmergency(clientFd, source: source, endpoint: endpoint)
+                    }
                     return
                 }
                 self.handleClient(clientFd)
@@ -137,18 +143,118 @@ final class DaemonServer {
         reply(400)
     }
 
+    private func readFullHttpRequest(_ fd: Int32, maxBodyBytes: Int = 262144) -> (method: String, rawPath: String, headers: [String: String], body: Data)? {
+        var input = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        var headerEnd: Data.Index?
+        var contentLength = 0
+        var method = "GET"
+        var rawPath = "/"
+        var headers: [String: String] = [:]
+
+        while input.count < maxBodyBytes + 16384 && ProcessInfo.processInfo.systemUptime < deadline {
+            if let end = headerEnd {
+                let bodySlice = input[end...]
+                if bodySlice.count >= contentLength {
+                    return (method, rawPath, headers, Data(bodySlice.prefix(contentLength)))
+                }
+            }
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            input.append(contentsOf: buf.prefix(n))
+            if headerEnd == nil, let boundary = input.range(of: Data("\r\n\r\n".utf8)) {
+                headerEnd = boundary.upperBound
+                let headStr = String(decoding: input[..<boundary.lowerBound], as: UTF8.self)
+                let lines = headStr.components(separatedBy: "\r\n")
+                let parts = (lines.first ?? "").split(separator: " ")
+                guard parts.count >= 2 else { return nil }
+                method = String(parts[0]).uppercased()
+                rawPath = String(parts[1])
+                for line in lines.dropFirst() {
+                    if let colon = line.firstIndex(of: ":") {
+                        let k = line[..<colon].lowercased().trimmingCharacters(in: .whitespaces)
+                        let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        headers[k] = v
+                    }
+                }
+                contentLength = min(max(0, Int(headers["content-length"] ?? "0") ?? 0), maxBodyBytes)
+                if input[boundary.upperBound...].count >= contentLength {
+                    return (method, rawPath, headers, Data(input[boundary.upperBound...].prefix(contentLength)))
+                }
+            }
+        }
+        if let end = headerEnd {
+            return (method, rawPath, headers, Data(input[end...]))
+        }
+        return nil
+    }
+
+    private func handleRemoteMcp(_ fd: Int32, source: String, endpoint: EmergencyEndpoint) {
+        defer { close(fd) }
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        func reply(_ status: Int, _ obj: [String: Any], extraHeaders: [String: String] = [:]) {
+            let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+            sendJson(fd, status: status, body: data, extraHeaders: extraHeaders)
+        }
+
+        guard endpoint.allows(source) else {
+            reply(403, ["ok": false, "error": ["code": "forbidden_source", "message": "Only loopback and verified Tailscale 100.64.0.0/10 peers are allowed."]])
+            return
+        }
+        guard let req = readFullHttpRequest(fd) else {
+            reply(400, ["ok": false, "error": ["code": "bad_request", "message": "Malformed HTTP request"]])
+            return
+        }
+        guard EmergencyEndpoint.matches(req.headers["authorization"] ?? "", token: token) else {
+            reply(401, ["ok": false, "error": ["code": "unauthorized", "message": "Invalid or missing Bearer token"]])
+            return
+        }
+
+        let cleanPath = req.rawPath.split(separator: "?").first.map(String.init)?.lowercased() ?? "/"
+        if req.method == "GET" && cleanPath == "/health" {
+            let s = SettingsStore.load()
+            let eff = AgentPermission.effective(configured: s.agentRemotePermission, leaseExpiresAt: s.agentRemoteLeaseExpiresAt)
+            reply(200, [
+                "ok": true,
+                "version": AppSettings.appVersion,
+                "transport": "streamable-http",
+                "permission": eff.effective.rawValue,
+                "leaseExpiresAt": s.agentRemoteLeaseExpiresAt
+            ])
+            return
+        }
+        if req.method == "GET" && cleanPath == "/mcp" {
+            reply(405, ["ok": false, "error": ["code": "method_not_allowed", "message": "Use POST /mcp with JSON-RPC 2.0"]])
+            return
+        }
+        guard req.method == "POST" && cleanPath == "/mcp" else {
+            reply(404, ["ok": false, "error": ["code": "not_found", "message": "Use POST /mcp or GET /health"]])
+            return
+        }
+        guard let rpc = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+            reply(400, ["jsonrpc": "2.0", "error": ["code": -32700, "message": "Parse error"]])
+            return
+        }
+        let sessionId = req.headers["mcp-session-id"] ?? UUID().uuidString.lowercased()
+        if let response = engine.agentControl.handleMcpJsonRpc(rpc, channel: "remote_http") {
+            reply(200, response, extraHeaders: ["Mcp-Session-Id": sessionId])
+        } else {
+            sendJson(fd, status: 202, body: Data(), extraHeaders: ["Mcp-Session-Id": sessionId])
+        }
+    }
+
     private func handleClient(_ fd: Int32) {
         defer { close(fd) }
-        var tv = timeval(tv_sec: 3, tv_usec: 0)
+        var tv = timeval(tv_sec: 10, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
 
-        var buf = [UInt8](repeating: 0, count: 4096)
-        let n = recv(fd, &buf, buf.count, 0)
-        guard n > 0 else { return }
-        let reqStr = String(decoding: buf[0..<n], as: UTF8.self)
-        let firstLine = reqStr.components(separatedBy: "\r\n").first ?? ""
-        let parts = firstLine.split(separator: " ")
-        let rawPath = parts.count >= 2 ? String(parts[1]) : "/"
+        guard let req = readFullHttpRequest(fd) else { return }
+        let method = req.method
+        let rawPath = req.rawPath
         let path = rawPath.split(separator: "?").first.map(String.init)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/")) ?? ""
 
         let encoder = JSONEncoder()
@@ -174,7 +280,7 @@ final class DaemonServer {
                 try engine.apiReload()
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
             case "select_ai":
-                guard parts.first == "POST", engine.apiSelectAi() else {
+                guard method == "POST", engine.apiSelectAi() else {
                     sendJson(fd, status: 409, body: Data("{}".utf8))
                     return
                 }
@@ -183,12 +289,59 @@ final class DaemonServer {
                 let updateIp = rawPath.contains("update=1")
                 engine.apiAiGuardReset(updateLockedIp: updateIp)
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
-            case "retry_download" where parts.first == "POST":
+            case "retry_download" where method == "POST":
                 engine.apiRetryDownload()
                 sendJson(fd, status: 200, body: Data("{}".utf8))
             case "heal":
                 engine.apiHeal()
                 sendJson(fd, status: 200, body: Data("{\"ok\":true}".utf8))
+            case "prepare_upgrade" where method == "POST":
+                let handoff = engine.apiPrepareUpgrade()
+                let hData = try encoder.encode(handoff)
+                let hObj = (try? JSONSerialization.jsonObject(with: hData)) ?? [:]
+                let resp = try JSONSerialization.data(withJSONObject: ["ok": true, "handoff": hObj])
+                sendJson(fd, status: 200, body: resp)
+            case "apply_upgrade" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let staged = obj["stagedAppPath"] as? String ?? ""
+                let (ok, msg) = engine.apiApplyUpgrade(stagedAppPath: staged)
+                let resp = try JSONSerialization.data(withJSONObject: ["ok": ok, "message": msg])
+                sendJson(fd, status: ok ? 200 : 400, body: resp)
+            case "agent/meta":
+                let meta = engine.agentControl.desktopMeta()
+                let resp = try JSONSerialization.data(withJSONObject: meta)
+                sendJson(fd, status: 200, body: resp)
+            case "agent/rotate_token" where method == "POST":
+                let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] ?? [:]
+                let scope = obj["scope"] as? String ?? "remote"
+                _ = engine.agentControl.tokens.rotate(scope: scope)
+                let meta = engine.agentControl.desktopMeta()
+                let resp = try JSONSerialization.data(withJSONObject: meta)
+                sendJson(fd, status: 200, body: resp)
+            case "agent/rpc" where method == "POST":
+                let localToken = engine.agentControl.tokens.localToken()
+                guard EmergencyEndpoint.matches(req.headers["authorization"] ?? "", token: localToken) else {
+                    sendJson(fd, status: 401, body: Data("{\"ok\":false,\"error\":{\"code\":\"unauthorized\",\"message\":\"Invalid local agent token\"}}".utf8))
+                    return
+                }
+                guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
+                    sendJson(fd, status: 400, body: Data("{\"ok\":false,\"error\":{\"code\":\"bad_request\",\"message\":\"Invalid JSON\"}}".utf8))
+                    return
+                }
+                if obj["jsonrpc"] != nil {
+                    if let reply = engine.agentControl.handleMcpJsonRpc(obj, channel: "local_stdio") {
+                        let resp = try JSONSerialization.data(withJSONObject: reply)
+                        sendJson(fd, status: 200, body: resp)
+                    } else {
+                        sendJson(fd, status: 202, body: Data())
+                    }
+                } else {
+                    let tool = obj["tool"] as? String ?? ""
+                    let args = obj["arguments"] as? [String: Any] ?? [:]
+                    let result = engine.agentControl.invokeTool(name: tool, args: args, channel: "local_cli")
+                    let resp = try JSONSerialization.data(withJSONObject: result)
+                    sendJson(fd, status: 200, body: resp)
+                }
             default:
                 sendJson(fd, status: 404, body: Data("{\"error\":\"not_found\"}".utf8))
             }
@@ -200,9 +353,24 @@ final class DaemonServer {
         }
     }
 
-    private func sendJson(_ fd: Int32, status: Int, body: Data) {
-        let statusText = status == 200 ? "OK" : (status == 404 ? "Not Found" : "Internal Server Error")
-        let header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+    private func sendJson(_ fd: Int32, status: Int, body: Data, extraHeaders: [String: String] = [:]) {
+        let statusText: String
+        switch status {
+        case 200: statusText = "OK"
+        case 202: statusText = "Accepted"
+        case 400: statusText = "Bad Request"
+        case 401: statusText = "Unauthorized"
+        case 403: statusText = "Forbidden"
+        case 404: statusText = "Not Found"
+        case 405: statusText = "Method Not Allowed"
+        case 409: statusText = "Conflict"
+        default: statusText = "Internal Server Error"
+        }
+        var header = "HTTP/1.1 \(status) \(statusText)\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: \(body.count)\r\n"
+        for (k, v) in extraHeaders {
+            header += "\(k): \(v)\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
         var payload = Data(header.utf8)
         payload.append(body)
         payload.withUnsafeBytes { ptr in

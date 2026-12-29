@@ -1,7 +1,7 @@
 import Foundation
 
 public struct AppSettings: Codable, Equatable {
-    public static let appVersion = "1.04"
+    public static let appVersion = "1.05"
     public static let editionTag = "公开版"
     public static let isPrivateEdition = false
     public static let defaultBuiltInSubUrl = ""
@@ -81,6 +81,18 @@ public struct AppSettings: Codable, Equatable {
     public var customSingleNodes: [String] = []
     public var customRules: [String] = []
 
+    // v1.05 AI Agent Control (CLI / Local stdio MCP / Tailscale Remote HTTP MCP) & City Skyline
+    public var agentLocalEnabled: Bool = false
+    public var agentLocalPermission: String = "read_only"
+    public var agentLocalLeaseExpiresAt: String = ""
+    public var agentRemoteEnabled: Bool = false
+    public var agentRemotePermission: String = "read_only"
+    public var agentRemoteLeaseExpiresAt: String = ""
+    public var agentAllowAiNodeChange: Bool = false
+    public var agentAutoRollbackSec: Int = 10
+    public var showCitySkyline: Bool = true
+    public var customAgentRules: [CustomAgentRule] = []
+
     public init() {}
 
     // Support decoding BOTH Windows PascalCase (.careybackup cross-platform import!) and camelCase JSON
@@ -136,6 +148,16 @@ public struct AppSettings: Codable, Equatable {
         case lastWeeklySuggestionUtc = "LastWeeklySuggestionUtc"
         case customSingleNodes = "CustomSingleNodes"
         case customRules = "CustomRules"
+        case agentLocalEnabled = "AgentLocalEnabled"
+        case agentLocalPermission = "AgentLocalPermission"
+        case agentLocalLeaseExpiresAt = "AgentLocalLeaseExpiresAt"
+        case agentRemoteEnabled = "AgentRemoteEnabled"
+        case agentRemotePermission = "AgentRemotePermission"
+        case agentRemoteLeaseExpiresAt = "AgentRemoteLeaseExpiresAt"
+        case agentAllowAiNodeChange = "AgentAllowAiNodeChange"
+        case agentAutoRollbackSec = "AgentAutoRollbackSec"
+        case showCitySkyline = "ShowCitySkyline"
+        case customAgentRules = "CustomAgentRules"
     }
 
     public init(from decoder: Decoder) throws {
@@ -193,6 +215,18 @@ public struct AppSettings: Codable, Equatable {
         lastWeeklySuggestionUtc = (try? c.decodeIfPresent(String.self, forKey: .lastWeeklySuggestionUtc)) ?? d.lastWeeklySuggestionUtc
         customSingleNodes = (try? c.decodeIfPresent([String].self, forKey: .customSingleNodes)) ?? []
         customRules = (try? c.decodeIfPresent([String].self, forKey: .customRules)) ?? []
+
+        agentLocalEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .agentLocalEnabled)) ?? d.agentLocalEnabled
+        agentLocalPermission = (try? c.decodeIfPresent(String.self, forKey: .agentLocalPermission)) ?? d.agentLocalPermission
+        agentLocalLeaseExpiresAt = (try? c.decodeIfPresent(String.self, forKey: .agentLocalLeaseExpiresAt)) ?? d.agentLocalLeaseExpiresAt
+        agentRemoteEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .agentRemoteEnabled)) ?? d.agentRemoteEnabled
+        agentRemotePermission = (try? c.decodeIfPresent(String.self, forKey: .agentRemotePermission)) ?? d.agentRemotePermission
+        agentRemoteLeaseExpiresAt = (try? c.decodeIfPresent(String.self, forKey: .agentRemoteLeaseExpiresAt)) ?? d.agentRemoteLeaseExpiresAt
+        agentAllowAiNodeChange = (try? c.decodeIfPresent(Bool.self, forKey: .agentAllowAiNodeChange)) ?? d.agentAllowAiNodeChange
+        agentAutoRollbackSec = (try? c.decodeIfPresent(Int.self, forKey: .agentAutoRollbackSec)) ?? d.agentAutoRollbackSec
+        if agentAutoRollbackSec < 5 || agentAutoRollbackSec > 60 { agentAutoRollbackSec = 10 }
+        showCitySkyline = (try? c.decodeIfPresent(Bool.self, forKey: .showCitySkyline)) ?? d.showCitySkyline
+        customAgentRules = (try? c.decodeIfPresent([CustomAgentRule].self, forKey: .customAgentRules)) ?? []
 
         defaultAiNode = (try? c.decode(String.self, forKey: .defaultAiNode)) ?? ""
         defaultDownloadNode = (try? c.decode(String.self, forKey: .defaultDownloadNode)) ?? ""
@@ -595,6 +629,27 @@ public enum AppPaths {
     public static var trafficStatsPath: String { (dataDir as NSString).appendingPathComponent("traffic_stats.json") }
     public static var serviceLogPath: String { (dataDir as NSString).appendingPathComponent("service.log") }
     public static var coreLogPath: String { (dataDir as NSString).appendingPathComponent("mihomo.log") }
+    public static var snapshotsDir: String {
+        let dir = (dataDir as NSString).appendingPathComponent("snapshots")
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        return dir
+    }
+    public static var agentAuditPath: String { (dataDir as NSString).appendingPathComponent("agent_audit.jsonl") }
+    public static var upgradeHandoffPath: String { (dataDir as NSString).appendingPathComponent("upgrade_handoff.json") }
+    public static var localAgentTokenPath: String { (dataDir as NSString).appendingPathComponent(".agent-local-token") }
+    public static var cliBinPath: String {
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let bundleExec = Bundle.main.executableURL?.deletingLastPathComponent().path {
+            candidates.append((bundleExec as NSString).appendingPathComponent("careyclash-cli"))
+        }
+        candidates.append("/usr/local/bin/careyclash-cli")
+        candidates.append("/Applications/CareyClash.app/Contents/MacOS/careyclash-cli")
+        candidates.append((projectRootCandidate as NSString).appendingPathComponent(".build/release/careyclash-cli"))
+        candidates.append((projectRootCandidate as NSString).appendingPathComponent(".build/debug/careyclash-cli"))
+        for c in candidates where fm.isExecutableFile(atPath: c) { return c }
+        return "/usr/local/bin/careyclash-cli"
+    }
     public static var faviconsDir: String {
         let dir = (dataDir as NSString).appendingPathComponent("favicons")
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)

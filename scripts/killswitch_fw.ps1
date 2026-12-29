@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet("enable", "disable", "status")]
+    [ValidateSet("enable", "disable", "status", "mcp-enable", "mcp-disable")]
     [string]$Action = "status"
 )
 
@@ -45,6 +45,15 @@ if (-not (Test-Admin)) {
     $proc = [System.Diagnostics.Process]::Start($psi)
     $proc.WaitForExit()
     exit $proc.ExitCode
+}
+
+if ($Action -in "mcp-enable","mcp-disable") {
+    $name = "CareyClash-MCP-29093"
+    Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+    if ($Action -eq "mcp-enable") {
+        New-NetFirewallRule -Name $name -DisplayName $name -Direction Inbound -Action Allow -Protocol TCP -LocalPort 29093 -RemoteAddress @("100.64.0.0/10","127.0.0.1") -Profile Any | Out-Null
+    }
+    exit 0
 }
 
 if ($Action -eq "enable") {

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -69,6 +69,7 @@ namespace CareyClash.App
         private Border _orbOuter;
         private WpfPath _orbPowerIcon;
         private TextBlock _txtOrbState;
+        private CitySkylineControl _skyline;
         private TextBlock _txtHeroNode;
         private Border _conflictStatusBar;
         private TextBlock _txtConflictBarMsg;
@@ -231,7 +232,7 @@ namespace CareyClash.App
             _pollTimer.Start();
 
             RefreshStateAsync();
-            AutoSyncSubscriptionOnStartupAsync();
+            if(Array.IndexOf(Environment.GetCommandLineArgs(),"--upgraded")<0)AutoSyncSubscriptionOnStartupAsync();
 
             // Check weekly rule suggestion schedule on startup
             CheckWeeklyHabitSchedule();
@@ -791,7 +792,12 @@ namespace CareyClash.App
 
             var orbCanvas = new Grid { Width = 132, Height = 132, Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Center };
             orbCanvas.MouseLeftButtonUp += delegate { OnPowerClicked(); };
-            heroStack.Children.Add(orbCanvas);
+            var heroLayer=new Grid();
+            _skyline=new CitySkylineControl(_isDark,_isGlass);
+            _skyline.ShowNode(_currentAiNode,_settings.ShowCitySkyline);
+            heroLayer.Children.Add(_skyline);
+            heroLayer.Children.Add(orbCanvas);
+            heroStack.Children.Add(heroLayer);
 
             _orbHalo = new Ellipse { Width = 130, Height = 130, Fill = CreateOrbHaloBrush(false, false) };
             orbCanvas.Children.Add(_orbHalo);
@@ -1504,6 +1510,7 @@ namespace CareyClash.App
                     finally { _modalOpen = false; }
                 }, false));
 
+            AddAgentSettings(stack);
             // Group 2: Independent Routing Modules (Shadowrocket #5 - survives subscription updates)
             stack.Children.Add(CreateGroupHeader("独立分流模块（更新订阅不覆盖）"));
             var modCard = CreateIosGroupCard();
@@ -1990,6 +1997,7 @@ namespace CareyClash.App
                 try
                 {
                     string repo = _settings.GitHubRepo;
+                    if(string.IsNullOrWhiteSpace(repo) && !AppSettings.IsPrivateEdition)repo="xg2008/CareyClash";
                     if (string.IsNullOrWhiteSpace(repo))
                     {
                         if (interactive) InvokeUi(delegate { ShowModalInfo("尚未配置更新仓库，请在设置文件中填写 GitHubRepo。"); });
@@ -2006,16 +2014,17 @@ namespace CareyClash.App
                         string tag = d != null && d.ContainsKey("tag_name") && d["tag_name"] != null ? d["tag_name"].ToString().Trim() : "";
                         string url = d != null && d.ContainsKey("html_url") && d["html_url"] != null ? d["html_url"].ToString().Trim() : ("https://github.com/" + repo + "/releases");
                         string cleanTag = tag.TrimStart('v', 'V');
-                        if (!string.IsNullOrEmpty(cleanTag) && !string.Equals(cleanTag, AppSettings.AppVersion, StringComparison.OrdinalIgnoreCase))
+                        Version releaseVersion;
+                        if (Version.TryParse(cleanTag,out releaseVersion) && releaseVersion > new Version(AppSettings.AppVersion))
                         {
                             InvokeUi(delegate
                             {
                                 _modalOpen = true;
                                 try
                                 {
-                                    if (ModalTheme.ShowAppleConfirm("发现新版本", "发现新版本 " + tag + "（当前 v" + AppSettings.AppVersion + "），是否打开 GitHub 下载页面？", _isDark, "前往下载", "稍后"))
+                                    if (ModalTheme.ShowAppleConfirm("发现新版本", "发现新版本 " + tag + "（当前 v" + AppSettings.AppVersion + "），将校验安装包并保留当前连接和配置。", _isDark, "一键无感升级", "稍后"))
                                     {
-                                        Process.Start(url);
+                                        RunBackground(delegate { DownloadUpgrade(d,repo,cleanTag); });
                                     }
                                 }
                                 finally { _modalOpen = false; }
@@ -3536,6 +3545,7 @@ namespace CareyClash.App
                         }
                     }
 
+                    _skyline.ShowNode(st.CoreRunning ? curAi : "",_settings.ShowCitySkyline);
                     if (_retryDownload != null)
                     {
                         _retryDownload.Visibility = st.CoreRunning && !string.IsNullOrEmpty(st.DownloadRecovery) ? Visibility.Visible : Visibility.Collapsed;

@@ -1,6 +1,14 @@
-# CareyClash-Mac v1.02（Open-Source 公开版）
+# CareyClash-Mac v1.03（Open-Source 公开版）
 
-原生 **Swift + SwiftUI + AppKit** 与 **Mihomo (Clash Meta)** 内核打造的 macOS 双通道代理客户端，专为 **Claude 零封号 + Mac mini 7×24 永不关机 + IP 零泄露** 设计。
+原生 **Swift + SwiftUI + AppKit** 与 **Mihomo (Clash Meta)** 内核打造的 macOS 双通道代理客户端，支持固定出口和独立下载通道。
+
+## v1.03 桌面版
+
+在规则模式下，未匹配的外网请求走固定出口组。专用文件下载域名跟随下载组，订阅提供的分流规则由本机规则替代。本机自定义规则仍优先，请核对已有的手动直连和下载例外。全局、直连和受信任 Wi-Fi 旁路不受此策略保护。节点名称固定也无法保证供应商一直提供同一个出口 IP。
+
+守护服务开启自愈后，约每 20 秒单独检测当前下载节点。连续三轮两个探测地址都不可达，才尝试同地区或其他可用节点。备用节点不写入默认配置。原节点每 60 秒检查一次，连续三次成功且已等待至少 180 秒才自动切回。首页可立即尝试切回，探测不通过会继续使用备用节点。重启守护服务会清空临时状态。
+
+应急服务默认使用 TCP 29092，仅接受本机回环或 Tailscale IPv4 和独立 Bearer 令牌。令牌由服务首次启动生成，保留在本机。Windows 存放在程序安装目录的 emergency_token.txt，macOS 存放在 /var/db/com.careyclash.emergency-token。macOS 只有同时识别到 Tailscale IPv4 和 IPv6 的同一 utun 接口时才启用远程监听。应急接口只允许改动下载组。
 
 ## v1.02 新增极严零泄露加固
 
@@ -13,6 +21,7 @@
 ## 核心特性
 
 - **双通道并行分流**：下载代理通道（`CareyProxy`）+ AI 代理通道（`CareyAI`），支持双订阅链式代理（`dialer-proxy`）与单订阅自动复用双通道防自环；内置 5 大独立分流模块，更新订阅不覆盖。
+- **双通道默认节点**　进入节点页，选择 AI 或下载通道，点「切换默认节点」。两次确认后保存。点普通节点行只切换当前节点。公开版更新沿用本机配置。
 - **macOS 系统级后台守护 (`LaunchDaemon`) + TUN 全接管**：开机优先拉起、异常秒重启、`NWPathMonitor` 网络切换自愈 + 休眠唤醒巡检；节点波动时弹窗问询（10 日稳定性加权 Top 5），绝不擅自切换导致 AI 封号。
 - **三段链路可视化诊断 + 多 VPN 冲突接管**：首页展示 `应用 → 核心 → 代理`，自动扫描 ClashX / Clash Verge / FlClash / Surge / sing-box / Hiddify / V2rayU 等冲突进程并一键清理夺回接管。
 - **8 项 Claude / AI 环境质检**：出口地区、固定节点锁、TUN、严格路由、`networksetup` 系统代理关闭、QUIC 屏蔽、`LaunchDaemon` 守护状态，以及 macOS Chrome / Edge / Brave / Vivaldi / Firefox 安全 DNS (DoH) 扫描与官方策略一键关闭。

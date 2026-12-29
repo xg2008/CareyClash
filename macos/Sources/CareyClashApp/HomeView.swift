@@ -34,19 +34,47 @@ struct HomeView: View {
         return FileManager.default.isExecutableFile(atPath: AppPaths.coreBinPath) ? "点击按钮一键稳连" : "缺少 Mihomo 内核"
     }
 
+    private var skylineRegion: SkylineRegion {
+        let hero = !vm.currentAiNode.isEmpty ? vm.currentAiNode : vm.currentNode
+        return SkylineRegion.classify(nodeName: hero, connected: vm.status.coreRunning)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            Text("CareyClash")
-                .font(.system(size: 25, weight: .bold))
-                .foregroundColor(theme.textPrimary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 2)
-                .padding(.bottom, 2)
+            HStack {
+                Text("CareyClash")
+                    .font(.system(size: 25, weight: .bold))
+                    .foregroundColor(theme.textPrimary)
+                Spacer()
+                if vm.settings.showCitySkyline {
+                    Text(skylineRegion.cityLabelZh)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(theme.textSub)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(theme.card.opacity(0.85))
+                        .cornerRadius(9)
+                }
+            }
+            .padding(.leading, 2)
+            .padding(.bottom, 2)
 
             Spacer(minLength: 4)
 
-            // Power Orb
-            Button { vm.onPowerClicked() } label: {
+            // Power Orb + Landmark City Skyline Backdrop
+            ZStack {
+                if vm.settings.showCitySkyline {
+                    CitySkylineView(
+                        region: skylineRegion,
+                        isDark: vm.isDark,
+                        isGlass: vm.settings.themeMode == "glass"
+                    )
+                    .frame(height: 124)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .allowsHitTesting(false)
+                }
+
+                Button { vm.onPowerClicked() } label: {
                 ZStack {
                     Circle()
                         .fill(
@@ -79,6 +107,7 @@ struct HomeView: View {
                 }
             }
             .buttonStyle(.plain)
+            }
 
             Text(heroNodeText)
                 .font(.system(size: 14.5, weight: .bold))
@@ -116,6 +145,15 @@ struct HomeView: View {
                 .padding(.bottom, 6)
             }
 
+            if let message = vm.status.downloadRecovery, !message.isEmpty {
+                HStack {
+                    Text(message).lineLimit(1).truncationMode(.middle).help(message)
+                    Button("立即尝试切回") {
+                        let settings = vm.settings, client = vm.client
+                        DispatchQueue.global().async { client.retryDownload(settings) }
+                    }
+                }.font(.system(size: 11)).padding(6).background(CCTheme.amber.opacity(0.25)).cornerRadius(9)
+            }
             // AI IP Drift Circuit-Breaker Alert Banner (v1.02 Zero-Leak Protection)
             if vm.status.aiIpDriftDetected {
                 VStack(alignment: .leading, spacing: 6) {

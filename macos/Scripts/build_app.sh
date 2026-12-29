@@ -17,7 +17,7 @@ cd "$ROOT_DIR"
 swift build -c release
 
 BIN_DIR="$(swift build -c release --show-bin-path)"
-if [ ! -x "${BIN_DIR}/CareyClash" ] || [ ! -x "${BIN_DIR}/CareyClashDaemon" ]; then
+if [ ! -x "${BIN_DIR}/CareyClash" ] || [ ! -x "${BIN_DIR}/CareyClashDaemon" ] || [ ! -x "${BIN_DIR}/careyclash-cli" ]; then
     echo "[ERROR] Expected release binaries missing in ${BIN_DIR}" >&2
     exit 1
 fi
@@ -63,7 +63,8 @@ mkdir -p "$MACOS_DIR" "${RES_DIR}/Core" "${RES_DIR}/Scripts" "${RES_DIR}/Assets"
 
 cp -f "${BIN_DIR}/CareyClash" "${MACOS_DIR}/CareyClash"
 cp -f "${BIN_DIR}/CareyClashDaemon" "${MACOS_DIR}/CareyClashDaemon"
-chmod +x "${MACOS_DIR}/CareyClash" "${MACOS_DIR}/CareyClashDaemon"
+cp -f "${BIN_DIR}/careyclash-cli" "${MACOS_DIR}/careyclash-cli"
+chmod +x "${MACOS_DIR}/CareyClash" "${MACOS_DIR}/CareyClashDaemon" "${MACOS_DIR}/careyclash-cli"
 
 cp -f "${ROOT_DIR}/Core/mihomo" "${RES_DIR}/Core/mihomo"
 chmod +x "${RES_DIR}/Core/mihomo"
@@ -100,9 +101,9 @@ cat > "${CONTENTS}/Info.plist" <<'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.04</string>
+    <string>1.05</string>
     <key>CFBundleVersion</key>
-    <string>103</string>
+    <string>105</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -120,7 +121,7 @@ EOF
 
 echo "[5/5] Ad-hoc signing ${APP_BUNDLE}..."
 # Remove Swift debug records containing absolute build paths before signing.
-for executable in "$MACOS_DIR/CareyClash" "$MACOS_DIR/CareyClashDaemon"; do
+for executable in "$MACOS_DIR/CareyClash" "$MACOS_DIR/CareyClashDaemon" "$MACOS_DIR/careyclash-cli"; do
     codesign --remove-signature "$executable"
     strip -S "$executable"
     codesign --force --sign - "$executable"

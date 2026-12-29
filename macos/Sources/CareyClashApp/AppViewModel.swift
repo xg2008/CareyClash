@@ -15,6 +15,7 @@ enum ActiveSheet: Identifiable, Equatable {
     case nodePriority
     case backupRestore
     case disclaimer
+    case agentControl
 
     var id: String {
         switch self {
@@ -29,6 +30,7 @@ enum ActiveSheet: Identifiable, Equatable {
         case .nodePriority: return "nodePriority"
         case .backupRestore: return "backupRestore"
         case .disclaimer: return "disclaimer"
+        case .agentControl: return "agentControl"
         }
     }
 }
@@ -68,6 +70,9 @@ final class AppViewModel: ObservableObject {
 
     @Published var recentDomains: [RecentDomainItem] = []
     @Published var ruleSuggestions: [RuleSuggestion] = []
+    @Published var agentMeta: [String: Any] = [:]
+    @Published var agentAuditEntries: [AgentAuditEntry] = []
+    @Published var agentSnapshots: [AgentSnapshot] = []
 
     var onTrayStateChanged: ((_ connected: Bool, _ connecting: Bool) -> Void)?
     var onShowUnstableAlert: ((_ status: DaemonStatus, _ defaultTw: String, _ twDelay: Int, _ top5: [RecommendedNode]) -> Void)?
@@ -879,16 +884,33 @@ final class AppViewModel: ObservableObject {
                       let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
                 let tag = (obj["tag_name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
                 let htmlUrl = (obj["html_url"] as? String) ?? "https://github.com/\(repo)/releases"
+                let assets = (obj["assets"] as? [[String: Any]]) ?? []
+                let dmgAssetUrl = assets.first(where: {
+                    let n = ($0["name"] as? String ?? "").lowercased()
+                    return n.hasSuffix(".dmg") && (n.contains("arm64") || n.contains("macos"))
+                })?["browser_download_url"] as? String
                 let cleanTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV"))
                 if !cleanTag.isEmpty && cleanTag.caseInsensitiveCompare(AppSettings.appVersion) != .orderedSame {
                     DispatchQueue.main.async {
                         let alert = NSAlert()
                         alert.messageText = "发现新版本 \(tag)"
-                        alert.informativeText = "当前版本 \(version)，是否前往 GitHub Releases 下载？"
-                        alert.addButton(withTitle: "前往下载")
-                        alert.addButton(withTitle: "稍后")
-                        if alert.runModal() == .alertFirstButtonReturn, let u = URL(string: htmlUrl) {
-                            NSWorkspace.shared.open(u)
+                        alert.informativeText = "当前版本 \(version)。支持无感热升级（保持外网、SSH 与 Tailscale 连接不断线）。"
+                        if dmgAssetUrl != nil {
+                            alert.addButton(withTitle: "一键无感升级")
+                            alert.addButton(withTitle: "前往 GitHub 下载")
+                            alert.addButton(withTitle: "稍后")
+                            let resp = alert.runModal()
+                            if resp == .alertFirstButtonReturn, let dUrl = dmgAssetUrl {
+                                self.performSeamlessMacUpgrade(dmgUrl: dUrl, tag: tag)
+                            } else if resp == .alertSecondButtonReturn, let u = URL(string: htmlUrl) {
+                                NSWorkspace.shared.open(u)
+                            }
+                        } else {
+                            alert.addButton(withTitle: "前往下载")
+                            alert.addButton(withTitle: "稍后")
+                            if alert.runModal() == .alertFirstButtonReturn, let u = URL(string: htmlUrl) {
+                                NSWorkspace.shared.open(u)
+                            }
                         }
                     }
                 } else if interactive {
@@ -896,6 +918,165 @@ final class AppViewModel: ObservableObject {
                 }
             }.resume()
         }
+    }
+
+    func performSeamlessMacUpgrade(dmgUrl: String, tag: String) {
+        showToast("正在后台下载 \(tag) 安装包（当前代理不断线）...")
+        bgQueue.async { [weak self] in
+            guard let self = self, let url = URL(string: dmgUrl) else { return }
+            let stageDir = (NSTemporaryDirectory() as NSString).appendingPathComponent("careyclash-upgrade-\(UUID().uuidString.prefix(8))")
+            let dmgFile = (stageDir as NSString).appendingPathComponent("upgrade.dmg")
+            let mountDir = (stageDir as NSString).appendingPathComponent("mnt")
+            let stagedApp = (stageDir as NSString).appendingPathComponent("CareyClash.app")
+            try? FileManager.default.createDirectory(atPath: mountDir, withIntermediateDirectories: true)
+
+            let sem = DispatchSemaphore(value: 0)
+            var dlOk = false
+            let task = URLSession.shared.downloadTask(with: url) { tmp, resp, err in
+                if err == nil, let tmp = tmp, let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    try? FileManager.default.moveItem(atPath: tmp.path, toPath: dmgFile)
+                    dlOk = FileManager.default.fileExists(atPath: dmgFile)
+                }
+                sem.signal()
+            }
+            task.resume()
+            _ = sem.wait(timeout: .now() + 180)
+            guard dlOk else {
+                self.showToast("下载安装包失败，请前往 GitHub 手动下载", isError: true)
+                return
+            }
+
+            // Mount DMG silently without Finder popup
+            let attach = Process()
+            attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+            attach.arguments = ["attach", dmgFile, "-nobrowse", "-quiet", "-mountpoint", mountDir]
+            try? attach.run(); attach.waitUntilExit()
+            defer {
+                let det = Process()
+                det.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+                det.arguments = ["detach", mountDir, "-quiet", "-force"]
+                try? det.run(); det.waitUntilExit()
+            }
+            let srcApp = (mountDir as NSString).appendingPathComponent("CareyClash.app")
+            guard FileManager.default.fileExists(atPath: srcApp) else {
+                self.showToast("安装包格式异常（未找到 CareyClash.app）", isError: true)
+                return
+            }
+            try? FileManager.default.removeItem(atPath: stagedApp)
+            try? FileManager.default.copyItem(atPath: srcApp, toPath: stagedApp)
+
+            // Prefer zero-password root daemon self-upgrade (v1.05+)
+            let (ok, msg) = self.client.applyRootSeamlessUpgrade(self.settings, stagedAppPath: stagedApp)
+            if ok {
+                self.showToast("无感热升级已接管：\(msg)")
+                return
+            }
+            // Fallback for first-time upgrade or non-root daemon: run install_daemon.sh upgrade once with admin privilege
+            let daemonSrc = (stagedApp as NSString).appendingPathComponent("Contents/MacOS/CareyClashDaemon")
+            let cliSrc = (stagedApp as NSString).appendingPathComponent("Contents/MacOS/careyclash-cli")
+            let coreSrc = (stagedApp as NSString).appendingPathComponent("Contents/Resources/Core")
+            let script = (stagedApp as NSString).appendingPathComponent("Contents/Resources/Scripts/install_daemon.sh")
+            let cmd = "/bin/bash \"\(script)\" upgrade \"\(stagedApp)\" \"\(daemonSrc)\" \"\(cliSrc)\" \"\(coreSrc)\""
+            let escaped = cmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+            p.arguments = ["-e", "do shell script \"\(escaped)\" with administrator privileges"]
+            try? p.run(); p.waitUntilExit()
+            if p.terminationStatus == 0 {
+                self.showToast("已无感升级到 \(tag)！")
+            } else {
+                self.showToast("升级已取消或失败（当前连接未受影响）", isError: true)
+            }
+        }
+    }
+
+    // MARK: - AI Agent Control (v1.05)
+
+    func refreshAgentControlState() {
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            let meta = self.client.fetchAgentMeta(self.settings) ?? [:]
+            let audits = AuditStore.list(limit: 30)
+            let snaps = SnapshotStore.list(limit: 20)
+            DispatchQueue.main.async {
+                self.agentMeta = meta
+                self.agentAuditEntries = audits
+                self.agentSnapshots = snaps
+            }
+        }
+    }
+
+    func grantAgentLease(remote: Bool, minutes: Int?) {
+        let exp: String
+        if let mins = minutes {
+            exp = AgentPermission.formatIsoDate(Date().addingTimeInterval(TimeInterval(mins * 60)))
+        } else {
+            exp = ""
+        }
+        if remote {
+            settings.agentRemoteEnabled = true
+            if AgentPermission.parse(settings.agentRemotePermission) == .readOnly {
+                settings.agentRemotePermission = AgentPermission.proxyControl.rawValue
+            }
+            settings.agentRemoteLeaseExpiresAt = exp
+        } else {
+            settings.agentLocalEnabled = true
+            if AgentPermission.parse(settings.agentLocalPermission) == .readOnly {
+                settings.agentLocalPermission = AgentPermission.proxyControl.rawValue
+            }
+            settings.agentLocalLeaseExpiresAt = exp
+        }
+        saveSettings()
+        refreshAgentControlState()
+        showToast(minutes == nil ? "已设为常驻写入托管" : "已授权 AI 写入租约 \(minutes!) 分钟")
+    }
+
+    func revokeAgentLease(remote: Bool) {
+        if remote {
+            settings.agentRemotePermission = AgentPermission.readOnly.rawValue
+            settings.agentRemoteLeaseExpiresAt = ""
+        } else {
+            settings.agentLocalPermission = AgentPermission.readOnly.rawValue
+            settings.agentLocalLeaseExpiresAt = ""
+        }
+        saveSettings()
+        refreshAgentControlState()
+        showToast("已立即收回写入租约，降级为只读模式")
+    }
+
+    func rotateRemoteMcpToken() {
+        bgQueue.async { [weak self] in
+            guard let self = self else { return }
+            if let meta = self.client.rotateAgentToken(self.settings, scope: "remote") {
+                DispatchQueue.main.async {
+                    self.agentMeta = meta
+                    self.showToast("已轮换远程 MCP Bearer Token，旧连接已断开")
+                }
+            } else {
+                self.showToast("请先启动后台守护服务再轮换 Token", isError: true)
+            }
+        }
+    }
+
+    func rollbackToSnapshot(_ snap: AgentSnapshot) {
+        guard let data = snap.settingsJson.data(using: .utf8),
+              var restored = try? JSONDecoder().decode(AppSettings.self, from: data) else {
+            showToast("快照数据解析失败", isError: true)
+            return
+        }
+        // Preserve desktop ACLs
+        restored.agentLocalEnabled = settings.agentLocalEnabled
+        restored.agentLocalPermission = settings.agentLocalPermission
+        restored.agentLocalLeaseExpiresAt = settings.agentLocalLeaseExpiresAt
+        restored.agentRemoteEnabled = settings.agentRemoteEnabled
+        restored.agentRemotePermission = settings.agentRemotePermission
+        restored.agentRemoteLeaseExpiresAt = settings.agentRemoteLeaseExpiresAt
+        restored.agentAllowAiNodeChange = settings.agentAllowAiNodeChange
+        settings = restored
+        saveSettings(hotReloadIfRunning: true)
+        AuditStore.append(AgentAuditEntry(channel: "desktop_ui", tool: "careyclash_audit", action: "rollback-apply", dryRun: false, ok: true, summary: "桌面端一键回滚快照 \(snap.id)", snapshotId: snap.id))
+        refreshAgentControlState()
+        showToast("已回滚到快照 \(snap.id)")
     }
 
     // MARK: - Backup & Restore (.careybackup compatible with Windows CareyClash!)

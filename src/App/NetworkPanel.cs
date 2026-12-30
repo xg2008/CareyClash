@@ -45,8 +45,8 @@ namespace CareyClash.App
         Button Small(string text,Action action,bool accent=false)
         {
             var button=new Button{Content=text,Padding=new Thickness(9,5,9,5),Margin=new Thickness(2,3,2,3),FontSize=11.5,
-                Cursor=Cursors.Hand,BorderThickness=new Thickness(0),Foreground=accent?Brushes.White:new SolidColorBrush(ColIosBlue),
-                Background=new SolidColorBrush(accent?Color.FromRgb(26,112,225):Color.FromArgb(26,55,138,246))};
+                Cursor=Cursors.Hand,BorderThickness=new Thickness(0),Foreground=accent?AccentInk:new SolidColorBrush(ColIosBlue),
+                Background=new SolidColorBrush(accent?ColActionBlue:Material != null ? Material.Well : Color.FromArgb(26,55,138,246))};
             var border=new FrameworkElementFactory(typeof(Border));
             border.SetValue(Border.CornerRadiusProperty,new CornerRadius(8));
             border.SetValue(Border.BackgroundProperty,new TemplateBindingExtension(Button.BackgroundProperty));

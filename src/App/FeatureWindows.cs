@@ -21,11 +21,11 @@ namespace CareyClash.App
 {
     internal static class ModalTheme
     {
-        public static WpfColor Bg(bool dark) { return dark ? WpfColor.FromRgb(24, 24, 28) : WpfColor.FromRgb(242, 245, 251); }
-        public static WpfColor Card(bool dark) { return dark ? WpfColor.FromRgb(36, 36, 42) : WpfColor.FromRgb(255, 255, 255); }
-        public static WpfColor TextPrimary(bool dark) { return dark ? WpfColor.FromRgb(243, 244, 246) : WpfColor.FromRgb(17, 24, 39); }
-        public static WpfColor TextSub(bool dark) { return dark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(107, 114, 128); }
-        public static WpfColor Divider(bool dark) { return dark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(229, 231, 235); }
+        public static WpfColor Bg(bool dark) { if (MainWindow.Material != null) return MainWindow.Material.Surface; return dark ? WpfColor.FromRgb(24, 24, 28) : WpfColor.FromRgb(242, 245, 251); }
+        public static WpfColor Card(bool dark) { if (MainWindow.Material != null) return MainWindow.Material.Card; return dark ? WpfColor.FromRgb(36, 36, 42) : WpfColor.FromRgb(255, 255, 255); }
+        public static WpfColor TextPrimary(bool dark) { if (MainWindow.Material != null) return MainWindow.Material.Primary; return dark ? WpfColor.FromRgb(243, 244, 246) : WpfColor.FromRgb(17, 24, 39); }
+        public static WpfColor TextSub(bool dark) { if (MainWindow.Material != null) return MainWindow.Material.Secondary; return dark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(107, 114, 128); }
+        public static WpfColor Divider(bool dark) { if (MainWindow.Material != null) return MainWindow.Material.Divider; return dark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(229, 231, 235); }
         public static readonly WpfColor Blue = WpfColor.FromRgb(0, 122, 255);
         public static readonly WpfColor Indigo = WpfColor.FromRgb(99, 102, 241);
         public static readonly WpfColor Emerald = WpfColor.FromRgb(16, 185, 129);

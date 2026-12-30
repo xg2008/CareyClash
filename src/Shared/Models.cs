@@ -3,15 +3,15 @@ using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
 
-[assembly: System.Reflection.AssemblyVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.6.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.06")]
+[assembly: System.Reflection.AssemblyVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.7.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.07")]
 
 namespace CareyClash.Shared
 {
     public partial class AppSettings
     {
-        public const string AppVersion = "1.06";
+        public const string AppVersion = "1.07";
         public const string EditionTag = "公开版";
         public const string DefaultBuiltInSubUrl = "";
         public const string DefaultGoogleSubUrl = "";
@@ -57,7 +57,7 @@ namespace CareyClash.Shared
 
         // UI & Personalization Settings
         public string Language { get; set; }
-        public string ThemeMode { get; set; } // "light", "dark", or "glass" (CareyDesk frosted glass default)
+        public string ThemeMode { get; set; } // Legacy glass follows Desk. Explicit choices: desk, light, dark, manual-glass.
         public bool GlassDefaultApplied { get; set; }
         public bool AutoUpdateEnabled { get; set; }
         public string GitHubRepo { get; set; }

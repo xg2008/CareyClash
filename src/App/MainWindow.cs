@@ -151,13 +151,14 @@ namespace CareyClash.App
         private TextBlock[] _tabIcons = new TextBlock[4];
         private TextBlock[] _tabLabels = new TextBlock[4];
 
-        private static string _themeMode = "glass"; // "light", "dark", "glass"
-        private static bool _isGlass { get { return string.Equals(_themeMode, "glass", StringComparison.OrdinalIgnoreCase); } }
-        private static bool _isDark { get { return _isGlass ? _glassDark : _themeMode == "dark"; } }
+        private static string _themeMode = "glass"; // desk, light, dark or glass
+        private static bool _isGlass { get { return Material != null ? Material.Live : _themeMode == "glass" || _themeMode == "desk"; } }
+        private static bool _isDark { get { return Material != null ? Material.Dark : _isGlass ? _glassDark : _themeMode == "dark"; } }
         private static WpfColor ColBg
         {
             get
             {
+                if (Material != null) return Material.Surface;
                 if (_isGlass) return _isDark ? WpfColor.FromArgb(47, 0, 0, 0) : WpfColor.FromArgb(98, 255, 255, 255);
                 return _isDark ? WpfColor.FromRgb(24, 24, 28) : WpfColor.FromRgb(242, 244, 248);
             }
@@ -166,14 +167,15 @@ namespace CareyClash.App
         {
             get
             {
+                if (Material != null) return Material.Card;
                 if (_isGlass) return _isDark ? WpfColor.FromArgb(23, 255, 255, 255) : WpfColor.FromArgb(126, 255, 255, 255);
                 return _isDark ? WpfColor.FromRgb(36, 36, 42) : WpfColor.FromRgb(255, 255, 255);
             }
         }
-        private static WpfColor ColTextPrimary { get { return _isDark ? WpfColor.FromRgb(248, 250, 252) : WpfColor.FromRgb(23, 27, 38); } }
-        private static WpfColor ColTextSub { get { return _isGlass ? (_isDark ? WpfColor.FromRgb(206, 211, 220) : WpfColor.FromRgb(67, 76, 91)) : (_isDark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(126, 136, 154)); } }
-        private static WpfColor ColIosBlue { get { return _isGlass ? (_isDark ? WpfColor.FromRgb(136, 193, 255) : WpfColor.FromRgb(0, 87, 176)) : WpfColor.FromRgb(0, 122, 255); } }
-        private static readonly WpfColor ColActionBlue = WpfColor.FromRgb(0, 104, 213);
+        private static WpfColor ColTextPrimary { get { if (Material != null) return Material.Primary; return _isDark ? WpfColor.FromRgb(248, 250, 252) : WpfColor.FromRgb(23, 27, 38); } }
+        private static WpfColor ColTextSub { get { if (Material != null) return Material.Secondary; return _isGlass ? (_isDark ? WpfColor.FromRgb(206, 211, 220) : WpfColor.FromRgb(67, 76, 91)) : (_isDark ? WpfColor.FromRgb(156, 163, 175) : WpfColor.FromRgb(126, 136, 154)); } }
+        private static WpfColor ColIosBlue { get { if (Material != null) return Material.Accent; return _isGlass ? (_isDark ? WpfColor.FromRgb(136, 193, 255) : WpfColor.FromRgb(0, 87, 176)) : WpfColor.FromRgb(0, 122, 255); } }
+        private static WpfColor ColActionBlue { get { return Material != null ? Material.Accent : WpfColor.FromRgb(0, 104, 213); } }
         private static readonly WpfColor ColEmerald = WpfColor.FromRgb(16, 185, 129);
         private static readonly WpfColor ColTeal = WpfColor.FromRgb(15, 118, 110);
         private static readonly WpfColor ColAmber = WpfColor.FromRgb(245, 158, 11);
@@ -182,6 +184,7 @@ namespace CareyClash.App
         {
             get
             {
+                if (Material != null) return Material.Divider;
                 if (_isGlass) return _isDark ? WpfColor.FromArgb(34, 255, 255, 255) : WpfColor.FromArgb(27, 20, 31, 44);
                 return _isDark ? WpfColor.FromRgb(55, 55, 64) : WpfColor.FromRgb(238, 240, 245);
             }
@@ -191,7 +194,7 @@ namespace CareyClash.App
         {
             if (string.Equals(mode, "light", StringComparison.OrdinalIgnoreCase)) return "light";
             if (string.Equals(mode, "dark", StringComparison.OrdinalIgnoreCase)) return "dark";
-            return "glass";
+            return mode == "manual-glass" ? "glass" : "desk";
         }
 
         public MainWindow(bool startSilent)
@@ -199,9 +202,10 @@ namespace CareyClash.App
             _settings = SettingsStore.Load();
             _themeMode = NormalizeThemeMode(_settings.ThemeMode);
 
+            bool uiUpgrade = Array.IndexOf(Environment.GetCommandLineArgs(),"--ui-upgrade") >= 0;
             // Enforce auto-start and system proxy disabled on launch per user preferences
-            if (_settings.DisableSystemProxy) _client.DisableWindowsSystemProxy();
-            if (_settings.AutoStartEnabled) EnsureAutoStartRegistry(true);
+            if (!uiUpgrade && _settings.DisableSystemProxy) _client.DisableWindowsSystemProxy();
+            if (!uiUpgrade && _settings.AutoStartEnabled) EnsureAutoStartRegistry(true);
 
             Title = "CareyClash v" + AppSettings.AppVersion + " · " + _settings.EditionLabel();
             Width = 392;
@@ -219,6 +223,7 @@ namespace CareyClash.App
             ModalTheme.AnchorWindow = this;
             ModalTheme.OnExternalClickMinimize = delegate { if (!_isPinned && IsVisible) CollapseToTray(true); };
 
+            StartBridge();
             BuildUi();
             SetupTray();
             PositionNearTray();
@@ -232,18 +237,30 @@ namespace CareyClash.App
             _pollTimer.Start();StartFeatureClock();
 
             RefreshStateAsync();
-            if(Array.IndexOf(Environment.GetCommandLineArgs(),"--upgraded")<0)AutoSyncSubscriptionOnStartupAsync();
+            if(!uiUpgrade && Array.IndexOf(Environment.GetCommandLineArgs(),"--upgraded")<0)AutoSyncSubscriptionOnStartupAsync();
 
             // Check weekly rule suggestion schedule on startup
-            CheckWeeklyHabitSchedule();
+            if (!uiUpgrade) CheckWeeklyHabitSchedule();
         }
 
         private void PositionNearTray()
         {
+            if (_userPlaced || WindowState != WindowState.Normal) return;
+            if (_deskAnchor != null && _source != null)
+            {
+                Rect frame = _deskAnchor.Place(Scale);
+                Width = frame.Width;
+                Height = frame.Height;
+                Left = frame.Left;
+                Top = frame.Top;
+                return;
+            }
+            Width = 392;
             var wa = SystemParameters.WorkArea;
             try
             {
-                string anchorPath = AnchorPath;
+                string local = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(BridgePath),"clash-anchor.json");
+                string anchorPath = File.GetLastWriteTimeUtc(local) > File.GetLastWriteTimeUtc(AnchorPath) ? local : AnchorPath;
                 if (File.Exists(anchorPath))
                 {
                     var fi = new FileInfo(anchorPath);
@@ -283,8 +300,11 @@ namespace CareyClash.App
                             // Match Desk's physical-pixel clamp so its second pass cannot move the popup.
                             double minX = left + 8 / scaleX;
                             Left = Math.Max(minX, Math.Min(iconCx - Width / 2, right - Width - 8 / scaleX));
-                            Height = Math.Min(736, Math.Max(420 / scaleY, barTop - top - 16 / scaleY));
-                            Top = Math.Max(top + 6 / scaleY, barTop - Height - 10 / scaleY);
+                            double gap = obj.ContainsKey("gapPx") ? Convert.ToDouble(obj["gapPx"]) : 10;
+                            double room = barTop - top - (8 + gap) / scaleY;
+                            if (room <= 0 || gap < 0 || gap > 256) throw new FormatException();
+                            Height = Math.Min(736, room);
+                            Top = barTop - Height - gap / scaleY;
                             return;
                         }
                     }
@@ -620,8 +640,9 @@ namespace CareyClash.App
         {
             _sinceHide.Reset();
             _minimizing = false;
+            if (!NativeVisible) { _userPlaced = false; WindowState = WindowState.Normal; }
+            RefreshBridge(false);
             PositionNearTray();
-            WindowState = WindowState.Normal;
             if (IsVisible && !NativeVisible) Hide();
             Show();
             Activate();
@@ -633,9 +654,9 @@ namespace CareyClash.App
             _glassDark = !Personalization("AppsUseLightTheme", true);
             var shell = _shell = new Border
             {
-                CornerRadius = new CornerRadius(11),
+                CornerRadius = new CornerRadius(ShellRadius),
                 Background = SolidSurface(),
-                BorderBrush = new SolidColorBrush(_isGlass
+                BorderBrush = Material != null ? Edge : new SolidColorBrush(_isGlass
                     ? (_isDark ? WpfColor.FromArgb(74, 255, 255, 255) : WpfColor.FromArgb(194, 255, 255, 255))
                     : ColDivider),
                 BorderThickness = new Thickness(1)
@@ -668,7 +689,7 @@ namespace CareyClash.App
                 }
             };
             Grid.SetRowSpan(topGlow, 2);
-            if (!_isGlass) rootGrid.Children.Add(topGlow);
+            if (!_isGlass && Material == null) rootGrid.Children.Add(topGlow);
 
             // Row 0: Header Bar — Drag zone is SEPARATE from buttons so Close/Pin ALWAYS respond cleanly!
             var headerGrid = new Grid();
@@ -678,7 +699,7 @@ namespace CareyClash.App
             var dragSurface = new Border { Background = WpfBrushes.Transparent };
             dragSurface.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
-                if (e.ButtonState == MouseButtonState.Pressed) DragMove();
+                if (e.ButtonState == MouseButtonState.Pressed) { _userPlaced = true; DragMove(); }
             };
             headerGrid.Children.Add(dragSurface);
 
@@ -953,13 +974,13 @@ namespace CareyClash.App
             heroStack.Children.Add(_aiDriftAlertBar);
 
             // Two Spacious Apple-Style Channel Cards: AI Channel + Download Channel (with Subscription Tag, Exit IP & Live Delay)
-            WpfColor aiAccent = _isGlass && _isDark ? WpfColor.FromRgb(214, 222, 255) : _isDark ? WpfColor.FromRgb(165, 180, 252) : WpfColor.FromRgb(79, 70, 229);
+            WpfColor aiAccent = Material != null ? Material.Accent : _isGlass && _isDark ? WpfColor.FromRgb(214, 222, 255) : _isDark ? WpfColor.FromRgb(165, 180, 252) : WpfColor.FromRgb(79, 70, 229);
             WpfColor dlAccent = _isGlass && _isDark ? WpfColor.FromRgb(146, 255, 210) : _isDark ? WpfColor.FromRgb(52, 211, 153) : ColTeal;
 
             _txtHomeAiIpLock = new TextBlock { Text = "🔓 IP锁", FontSize = 10.2, FontWeight = FontWeights.SemiBold, Foreground = new SolidColorBrush(ColTextSub) };
             _btnHomeAiIpLock = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
+                Background = new SolidColorBrush(Material != null ? Material.Well : _isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
                 CornerRadius = new CornerRadius(9),
                 Padding = new Thickness(7, 3, 7, 3),
                 Margin = new Thickness(0, 0, 5, 0),
@@ -1046,8 +1067,9 @@ namespace CareyClash.App
             var card = new Border
             {
                 Height = 116,
-                CornerRadius = new CornerRadius(_isGlass ? 8 : 18),
-                Background = new SolidColorBrush(ColCard),
+                CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 18)),
+                Background = Material != null ? Raised : new SolidColorBrush(ColCard),
+                BorderBrush = Material != null ? Edge : null, BorderThickness = new Thickness(Material != null ? 1 : 0),
                 Padding = new Thickness(10, 12, 10, 12),
                 Cursor = Cursors.Hand,
                 Effect = CreateCardShadow()
@@ -1079,10 +1101,10 @@ namespace CareyClash.App
         {
             var card = new Border
             {
-                Background = new SolidColorBrush(_isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(240, 36, 36, 42) : WpfColor.FromArgb(238, 255, 255, 255))),
-                CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
+                Background = new SolidColorBrush(Material != null || _isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(240, 36, 36, 42) : WpfColor.FromArgb(238, 255, 255, 255))),
+                CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 16)),
                 Padding = new Thickness(12, 9, 12, 9),
-                BorderBrush = new SolidColorBrush(_isGlass ? ColDivider : WpfColor.FromArgb(_isDark ? (byte)55 : (byte)32, accent.R, accent.G, accent.B)),
+                BorderBrush = Material != null ? Edge : new SolidColorBrush(_isGlass ? ColDivider : WpfColor.FromArgb(_isDark ? (byte)55 : (byte)32, accent.R, accent.G, accent.B)),
                 BorderThickness = new Thickness(1),
                 Effect = CreateCardShadow()
             };
@@ -1132,7 +1154,7 @@ namespace CareyClash.App
 
             var subTag = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
+                Background = new SolidColorBrush(Material != null ? Material.Well : _isDark ? WpfColor.FromArgb(30, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(6, 1.5, 6, 1.5),
                 Margin = new Thickness(0, 0, 8, 0),
@@ -1141,7 +1163,7 @@ namespace CareyClash.App
             };
             var delayPill = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromArgb(24, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
+                Background = new SolidColorBrush(Material != null ? Material.Well : _isDark ? WpfColor.FromArgb(24, 255, 255, 255) : WpfColor.FromRgb(241, 245, 249)),
                 CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(6, 1.5, 6, 1.5),
                 VerticalAlignment = VerticalAlignment.Center,
@@ -1226,7 +1248,7 @@ namespace CareyClash.App
             btnAddSub.MouseLeftButtonUp += delegate { OpenAddSubscriptionModal(); };
             rightBtnStack.Children.Add(btnAddSub);
 
-            _txtTestAllLabel = new TextBlock { Text = "全部测速", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White };
+            _txtTestAllLabel = new TextBlock { Text = "全部测速", FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = AccentInk };
             var btnTest = new Border
             {
                 Background = new SolidColorBrush(ColActionBlue),
@@ -1243,7 +1265,7 @@ namespace CareyClash.App
             // iOS Segmented Tab Bar: AI代理通道 | 下载代理通道
             var segTrack = new Border
             {
-                Background = new SolidColorBrush(_isDark ? WpfColor.FromRgb(46, 46, 54) : WpfColor.FromRgb(226, 232, 240)),
+                Background = new SolidColorBrush(Material != null ? Material.Well : _isDark ? WpfColor.FromRgb(46, 46, 54) : WpfColor.FromRgb(226, 232, 240)),
                 CornerRadius = new CornerRadius(14),
                 Padding = new Thickness(3),
                 Margin = new Thickness(0, 0, 0, 10)
@@ -1328,7 +1350,7 @@ namespace CareyClash.App
             var hdr = new Grid { Margin = new Thickness(2, 0, 2, 12) };
             hdr.Children.Add(new TextBlock { Text = "节点质检", FontSize = 24, FontWeight = FontWeights.Bold, Foreground = new SolidColorBrush(ColTextPrimary), VerticalAlignment = VerticalAlignment.Center });
 
-            _txtReAuditLabel = new TextBlock { Text = "重新质检", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White };
+            _txtReAuditLabel = new TextBlock { Text = "重新质检", FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = AccentInk };
             var btnReAudit = new Border
             {
                 Background = new SolidColorBrush(ColActionBlue),
@@ -1346,7 +1368,7 @@ namespace CareyClash.App
             // Top Claude Status Banner
             _auditBanner = new Border
             {
-                CornerRadius = new CornerRadius(_isGlass ? 8 : 18),
+                CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 18)),
                 Padding = new Thickness(16, 14, 16, 14),
                 Margin = new Thickness(0, 0, 0, 14),
                 Background = _isDark
@@ -1411,29 +1433,13 @@ namespace CareyClash.App
                 }, true));
 
             var themeTogglePanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            var btnLight = CreateThemeChoiceBtn("白天", _themeMode == "light", delegate
+            foreach (string choice in new[] { "desk", "light", "dark", "glass" })
             {
-                if (_themeMode == "light") return;
-                _settings.ThemeMode = "light"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "light";
-                RebuildUiPreservingTab(3);
-            });
-            var btnDark = CreateThemeChoiceBtn("黑夜", _themeMode == "dark", delegate
-            {
-                if (_themeMode == "dark") return;
-                _settings.ThemeMode = "dark"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "dark";
-                RebuildUiPreservingTab(3);
-            });
-            var btnGlass = CreateThemeChoiceBtn("透明", _themeMode == "glass", delegate
-            {
-                if (_themeMode == "glass") return;
-                _settings.ThemeMode = "glass"; _settings.GlassDefaultApplied = true; SettingsStore.Save(_settings); _themeMode = "glass";
-                RebuildUiPreservingTab(3);
-            });
-            btnDark.Margin = new Thickness(5, 0, 0, 0);
-            btnGlass.Margin = new Thickness(5, 0, 0, 0);
-            themeTogglePanel.Children.Add(btnLight);
-            themeTogglePanel.Children.Add(btnDark);
-            themeTogglePanel.Children.Add(btnGlass);
+                string label = choice == "desk" ? "跟随 CareyDesk" : choice == "light" ? "浅色" : choice == "dark" ? "深色" : "透明";
+                var button = CreateThemeChoiceBtn(label, _themeMode == choice, delegate { SelectAppearance(choice); });
+                button.Margin = new Thickness(3, 0, 0, 0);
+                themeTogglePanel.Children.Add(button);
+            }
             genStack.Children.Add(CreateBaseSettingRow("🌗", WpfColor.FromRgb(88, 86, 214), "主题风格", themeTogglePanel, true));
 
             genStack.Children.Add(CreateActionRow("↕", WpfColor.FromRgb(14, 165, 233), "自定义节点地区排序",
@@ -1488,6 +1494,7 @@ namespace CareyClash.App
                         {
                             _settings = SettingsStore.Load();
                             _themeMode = NormalizeThemeMode(_settings.ThemeMode);
+                            RefreshBridge(false);
                             Title = "CareyClash v" + AppSettings.AppVersion + " · " + _settings.EditionLabel();
                             RebuildUiPreservingTab(3);
                             if (_status.CoreRunning) RunBackground(delegate { _client.RestartCore(_settings); RefreshStateAsync(); });
@@ -1834,16 +1841,16 @@ namespace CareyClash.App
         {
             var b = new Border
             {
-                Background = new SolidColorBrush(active ? ColIosBlue : ColBg),
+                Background = new SolidColorBrush(active ? ColIosBlue : Material != null ? Material.Well : ColBg),
                 CornerRadius = new CornerRadius(10),
-                Padding = new Thickness(10, 4, 10, 4),
+                Padding = new Thickness(6, 4, 6, 4),
                 Cursor = Cursors.Hand,
-                Child = new TextBlock { Text = label, FontSize = 11.5, FontWeight = active ? FontWeights.Bold : FontWeights.Normal, Foreground = active ? (_isGlass && _isDark ? WpfBrushes.Black : WpfBrushes.White) : new SolidColorBrush(ColTextSub) }
+                Child = new TextBlock { Text = label, FontSize = 11.5, FontWeight = active ? FontWeights.Bold : FontWeights.Normal, Foreground = active ? AccentInk : new SolidColorBrush(ColTextSub) }
             };
-            if (_isGlass && !active)
+            if ((Material != null || _isGlass) && !active)
             {
                 b.MouseEnter += delegate { b.Background = new SolidColorBrush(ColDivider); };
-                b.MouseLeave += delegate { b.Background = new SolidColorBrush(ColBg); };
+                b.MouseLeave += delegate { b.Background = new SolidColorBrush(Material != null ? Material.Well : ColBg); };
             }
             b.MouseLeftButtonUp += delegate { onClick(); };
             return b;
@@ -1851,9 +1858,14 @@ namespace CareyClash.App
 
         private void RebuildUiPreservingTab(int tabIndex)
         {
+            string aiIp = _txtHomeAiIp.Text, dlIp = _txtHomeDlIp.Text;
+            double savedHomeScroll = _pageHome.VerticalOffset;
             double savedSettingsScroll = _pageSettings != null ? _pageSettings.VerticalOffset : 0;
             double savedAuditScroll = _pageAudit != null ? _pageAudit.VerticalOffset : 0;
             BuildUi();
+            _txtHomeAiIp.Text = aiIp;
+            _txtHomeDlIp.Text = dlIp;
+            _pageHome.ScrollToVerticalOffset(savedHomeScroll);
             SwitchTab(tabIndex);
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
             {
@@ -2074,8 +2086,8 @@ namespace CareyClash.App
         {
             var bar = new Border
             {
-                Background = new SolidColorBrush(_isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(248, 30, 30, 36) : WpfColor.FromArgb(248, 255, 255, 255))),
-                CornerRadius = new CornerRadius(0, 0, 10, 10),
+                Background = new SolidColorBrush(Material != null || _isGlass ? ColCard : (_isDark ? WpfColor.FromArgb(248, 30, 30, 36) : WpfColor.FromArgb(248, 255, 255, 255))),
+                CornerRadius = new CornerRadius(0, 0, Math.Max(0,ShellRadius-1), Math.Max(0,ShellRadius-1)),
                 BorderBrush = new SolidColorBrush(ColDivider),
                 BorderThickness = new Thickness(0, 1, 0, 0)
             };
@@ -2095,7 +2107,7 @@ namespace CareyClash.App
         private Border CreateTabButton(int index, string icon, string title)
         {
             var b = _tabButtons[index] = new Border { Background = WpfBrushes.Transparent, Cursor = Cursors.Hand };
-            if (_isGlass)
+            if (Material != null || _isGlass)
             {
                 b.Margin = new Thickness(5, 8, 5, 8);
                 b.CornerRadius = new CornerRadius(12);
@@ -2132,7 +2144,8 @@ namespace CareyClash.App
 
             for (int i = 0; i < 4; i++)
             {
-                if (_isGlass) _tabButtons[i].Background = i == index
+                if (Material != null) _tabButtons[i].Background = i == index ? (WpfBrush)new SolidColorBrush(Material.Well) : WpfBrushes.Transparent;
+                else if (_isGlass) _tabButtons[i].Background = i == index
                     ? (WpfBrush)new SolidColorBrush(WpfColor.FromArgb(_isDark ? (byte)46 : (byte)30, 50, 145, 255)) : WpfBrushes.Transparent;
                 var brush = new SolidColorBrush(i == index ? ColIosBlue : ColTextSub);
                 _tabIcons[i].Foreground = brush;
@@ -2585,10 +2598,10 @@ namespace CareyClash.App
         {
             return new Border
             {
-                CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
+                CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 16)),
                 Background = new SolidColorBrush(ColCard),
-                BorderBrush = _isGlass ? new SolidColorBrush(ColDivider) : null,
-                BorderThickness = _isGlass ? new Thickness(1) : new Thickness(0),
+                BorderBrush = Material != null ? Edge : _isGlass ? new SolidColorBrush(ColDivider) : null,
+                BorderThickness = Material != null || _isGlass ? new Thickness(1) : new Thickness(0),
                 Effect = CreateCardShadow()
             };
         }
@@ -2600,7 +2613,7 @@ namespace CareyClash.App
 
         private static Border CreateRightBentoCard(string iconGlyph, string title, TextBlock valueBlock, Action onClick)
         {
-            var card = new Border { Height = 68, CornerRadius = new CornerRadius(_isGlass ? 8 : 18), Background = new SolidColorBrush(ColCard), Padding = new Thickness(12, 10, 12, 10), Cursor = Cursors.Hand, Effect = CreateCardShadow() };
+            var card = new Border { Height = 68, CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 18)), Background = new SolidColorBrush(ColCard), Padding = new Thickness(12, 10, 12, 10), Cursor = Cursors.Hand, Effect = CreateCardShadow() };
             card.MouseLeftButtonUp += delegate { onClick(); };
             var g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
@@ -2628,7 +2641,7 @@ namespace CareyClash.App
                 Padding = new Thickness(12, 6, 12, 6),
                 Margin = margin,
                 Cursor = Cursors.Hand,
-                Child = new TextBlock { Text = text, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = primary ? WpfBrushes.White : new SolidColorBrush(ColTextPrimary), HorizontalAlignment = HorizontalAlignment.Center }
+                Child = new TextBlock { Text = text, FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = primary ? AccentInk : new SolidColorBrush(ColTextPrimary), HorizontalAlignment = HorizontalAlignment.Center }
             };
             b.MouseLeftButtonUp += delegate { onClick(); };
             return b;
@@ -2652,7 +2665,7 @@ namespace CareyClash.App
             inner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             container.Children.Add(inner);
 
-            var squircle = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(7), Background = new SolidColorBrush(iconBg), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Child = new TextBlock { Text = icon, FontSize = 12.5, Foreground = WpfBrushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
+            var squircle = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(7), Background = new SolidColorBrush(iconBg), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Child = new TextBlock { Text = icon, FontSize = 12.5, Foreground = Material != null && iconBg == ColIosBlue ? AccentInk : WpfBrushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } };
             Grid.SetColumn(squircle, 0);
             inner.Children.Add(squircle);
 
@@ -2695,13 +2708,15 @@ namespace CareyClash.App
 
         private static DropShadowEffect CreateCardShadow()
         {
+            if (Material != null) return new DropShadowEffect { Color = WpfColor.FromRgb(5,12,24),
+                BlurRadius = 3+7*Material.Depth, ShadowDepth = 3*Material.Depth, Opacity = Material.Depth*(_isDark ? .35 : .17) };
             if (_isGlass) return null;
             return new DropShadowEffect { Color = WpfColor.FromRgb(15, 23, 42), BlurRadius = 16, ShadowDepth = 2, Opacity = 0.055 };
         }
 
         private static WpfBrush CreateOrbHaloBrush(bool connected, bool busy)
         {
-            WpfColor c = busy ? ColAmber : (connected ? WpfColor.FromRgb(56, 189, 248) : WpfColor.FromRgb(148, 163, 184));
+            WpfColor c = busy ? ColAmber : Material != null ? Material.Accent : (connected ? WpfColor.FromRgb(56, 189, 248) : WpfColor.FromRgb(148, 163, 184));
             return new RadialGradientBrush
             {
                 GradientStops = new GradientStopCollection
@@ -2714,6 +2729,7 @@ namespace CareyClash.App
 
         private static WpfBrush CreateOrbSphereBrush(bool connected, bool busy)
         {
+            if (Material != null) return new LinearGradientBrush(Material.Elevated, Material.Well, 75);
             if (_isDark)
             {
                 if (busy) return new LinearGradientBrush(WpfColor.FromRgb(56, 40, 16), WpfColor.FromRgb(40, 28, 12), 45);
@@ -2731,7 +2747,7 @@ namespace CareyClash.App
             {
                 Height = 40,
                 CornerRadius = new CornerRadius(12),
-                Background = new SolidColorBrush(ColCard),
+                Background = Material != null ? Raised : new SolidColorBrush(ColCard),
                 BorderBrush = new SolidColorBrush(ColDivider),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand,
@@ -2847,7 +2863,7 @@ namespace CareyClash.App
                         Padding = new Thickness(16, 8, 16, 8),
                         Cursor = Cursors.Hand,
                         Margin = new Thickness(0, 0, 8, 0),
-                        Child = new TextBlock { Text = "一键修复", FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = WpfBrushes.White }
+                        Child = new TextBlock { Text = "一键修复", FontSize = 12.5, FontWeight = FontWeights.Bold, Foreground = AccentInk }
                     };
                     btnFix.MouseLeftButtonUp += delegate
                     {
@@ -2968,7 +2984,7 @@ namespace CareyClash.App
             bool amberState = busy || warning;
             _orbHalo.Fill = CreateOrbHaloBrush(connected && !warning, amberState);
             _orbOuter.Background = CreateOrbSphereBrush(connected && !warning, amberState);
-            _orbOuter.BorderBrush = new SolidColorBrush(_isDark
+            _orbOuter.BorderBrush = Material != null ? Edge : new SolidColorBrush(_isDark
                 ? (amberState ? WpfColor.FromArgb(115, 251, 191, 36) : (connected ? WpfColor.FromArgb(110, 52, 211, 153) : WpfColor.FromArgb(65, 255, 255, 255)))
                 : WpfColor.FromArgb(200, 255, 255, 255));
             WpfColor iconCol = amberState
@@ -2977,6 +2993,7 @@ namespace CareyClash.App
             _orbPowerIcon.Data = Geometry.Parse(warning
                 ? "M12,3 L22,20 L2,20 Z M12,9 L12,14 M12,17 L12,17.6"
                 : "M12,3 L12,11 M16.95,6.05 A8,8 0 1,1 7.05,6.05");
+            if (Material != null && connected && !amberState) iconCol = Material.Accent;
             _orbPowerIcon.Stroke = new SolidColorBrush(iconCol);
             _txtOrbState.Foreground = new SolidColorBrush(iconCol);
         }
@@ -2992,7 +3009,7 @@ namespace CareyClash.App
                 var subCard = new Border
                 {
                     Background = new SolidColorBrush(ModalTheme.Card(_isDark)),
-                    CornerRadius = new CornerRadius(_isGlass ? 8 : 16),
+                    CornerRadius = new CornerRadius(CardRadius(_isGlass ? 8 : 16)),
                     Padding = new Thickness(14, 12, 14, 12),
                     Margin = new Thickness(0, 2, 0, 8)
                 };
@@ -3045,7 +3062,7 @@ namespace CareyClash.App
                 subBtnRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 subStack.Children.Add(subBtnRow);
 
-                _txtImportBtnLabel = new TextBlock { Text = "同步双订阅", FontSize = 12.2, FontWeight = FontWeights.SemiBold, Foreground = WpfBrushes.White, HorizontalAlignment = HorizontalAlignment.Center };
+                _txtImportBtnLabel = new TextBlock { Text = "同步双订阅", FontSize = 12.2, FontWeight = FontWeights.SemiBold, Foreground = AccentInk, HorizontalAlignment = HorizontalAlignment.Center };
                 var btnImport = new Border { Background = new SolidColorBrush(ColActionBlue), CornerRadius = new CornerRadius(10), Padding = new Thickness(0, 9, 0, 9), Cursor = Cursors.Hand, Child = _txtImportBtnLabel };
                 btnImport.MouseLeftButtonUp += delegate { OnImportSubscriptionClicked(); };
                 Grid.SetColumn(btnImport, 0);

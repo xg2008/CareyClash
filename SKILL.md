@@ -1,9 +1,9 @@
 ---
 name: careyclash
-description: Inspect CareyClash Windows v1.06 and manage authorized routing with seven MCP tools.
+description: Inspect CareyClash Windows v1.07 and manage authorized routing with seven MCP tools.
 ---
 
-# CareyClash Windows v1.06
+# CareyClash Windows v1.07
 
 Run `careyclash-cli mcp` for stdio. Use the desktop grants for local access or Tailscale HTTP on port 29093. Read `careyclash://status`, `careyclash://routing` and `careyclash://audit` first. Check the lease and permissions. Preview writes with dryRun and retain the snapshotId when provided.
 

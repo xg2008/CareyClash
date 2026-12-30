@@ -74,14 +74,13 @@ namespace CareyClash.App
             var brush = next.CreateBrush();
             brush.SetSourceParameter("Backdrop", compositor.CreateHostBackdropBrush());
             panel.Brush = brush;
-            shape.CornerRadius = new Vector2(11 * scale);
             shadow.BlurRadius = 22 * scale;
             shadow.Offset = new Vector3(0, 5 * scale, 0);
             factory = next;
             dpi = scale;
         }
 
-        public void Sync(IntPtr front, bool visible, float scale, bool dark)
+        public void Sync(IntPtr front, bool visible, float scale, bool dark, float radius)
         {
             if (!visible)
             {
@@ -95,6 +94,7 @@ namespace CareyClash.App
             if (factory.LoadStatus != CompositionEffectFactoryLoadStatus.Success && factory.LoadStatus != CompositionEffectFactoryLoadStatus.Pending)
                 throw new InvalidOperationException("Composition blur unavailable");
             int w = r.right - r.left, h = r.bottom - r.top;
+            shape.CornerRadius = new Vector2(radius * scale);
             panel.Size = shape.Size = new Vector2(w, h);
             shadow.Opacity = dark ? 0.24f : 0.132f;
             int pad = (int)Math.Ceiling(28 * scale);

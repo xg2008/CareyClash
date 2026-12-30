@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -65,6 +65,7 @@ namespace CareyClash.App
             DwmSetWindowAttribute(_hwnd, 3, ref on, 4); // disable DWM minimize animation
             DwmSetWindowAttribute(_hwnd, 33, ref rounded, 4);
             DwmSetWindowAttribute(_hwnd, 34, ref noBorder, 4);
+            RefreshBridge(false);
             ApplyMaterial();
             PositionNearTray();
         }
@@ -83,7 +84,16 @@ namespace CareyClash.App
                 try { _glass = new DeskGlass(); _glass.Initialize(Scale); }
                 catch (Exception ex) { DropMaterial(ex); }
             }
-            _shell.Background = live && _glass != null
+            if (Material != null && live && _glass != null)
+            {
+                // glassOpacity is the surface alpha expressed as a float, not a second opacity factor.
+                var tint = Material.Surface;
+                tint.A = (byte)Math.Round(255 * Material.Opacity);
+                var low = tint;
+                low.A = (byte)Math.Round(255 * (Material.Opacity + .25 * (1 - Material.Opacity)));
+                _shell.Background = new LinearGradientBrush(tint,low,90);
+            }
+            else _shell.Background = live && _glass != null
                 ? (Brush)new LinearGradientBrush(
                     _isDark ? Color.FromArgb(176, 38, 41, 48) : Color.FromArgb(191, 253, 254, 255),
                     _isDark ? Color.FromArgb(158, 22, 24, 30) : Color.FromArgb(172, 233, 238, 244), 90)
@@ -93,6 +103,7 @@ namespace CareyClash.App
 
         private static Brush SolidSurface()
         {
+            if (Material != null) return new SolidColorBrush(Color.FromRgb(ColBg.R, ColBg.G, ColBg.B));
             return new SolidColorBrush(_isGlass ? (_isDark ? Color.FromRgb(35, 37, 43) : Color.FromRgb(241, 244, 248)) : ColBg);
         }
 
@@ -106,7 +117,7 @@ namespace CareyClash.App
         private void SyncMaterial(bool visible)
         {
             if (_glass == null) return;
-            try { _glass.Sync(_hwnd, visible && _isGlass && _shell.Background is LinearGradientBrush, Scale, _isDark); }
+            try { _glass.Sync(_hwnd, visible && _isGlass && _shell.Background is LinearGradientBrush, Scale, _isDark, (float)ShellRadius); }
             catch (Exception ex) { DropMaterial(ex); }
         }
 
@@ -170,7 +181,17 @@ namespace CareyClash.App
                 {
                     // Native SW_HIDE/SW_SHOW do not necessarily update WPF Visibility.
                     _changingVisibility = true;
-                    try { if (NativeVisible) Show(); else Hide(); }
+                    try
+                    {
+                        if (NativeVisible)
+                        {
+                            _userPlaced = false;
+                            RefreshBridge(false);
+                            PositionNearTray();
+                            Show();
+                        }
+                        else Hide();
+                    }
                     finally { _changingVisibility = false; }
                 }
             }));
@@ -179,6 +200,8 @@ namespace CareyClash.App
         private IntPtr WindowMessage(IntPtr hwnd, int msg, IntPtr wp, IntPtr lp, ref bool handled)
         {
             if (_isExiting) return IntPtr.Zero;
+            if (msg == 0x0231) _userPlaced = true; // WM_ENTERSIZEMOVE
+            if (msg == 0x02E0) QueueBridge(); // WM_DPICHANGED
             if (msg == WM_SYSCOMMAND && (wp.ToInt64() & 0xfff0) == SC_MINIMIZE)
             {
                 handled = true;
@@ -202,6 +225,23 @@ namespace CareyClash.App
                     Marshal.StructureToPtr(pos, lp, false);
                 }
             }
+            else if (msg == WM_WINDOWPOSCHANGING && _deskAnchor != null && !_userPlaced &&
+                     WindowState == WindowState.Normal && NativeVisible)
+            {
+                // Desk 2.3 also applies a move-only workBottom clamp after opening.
+                // Match only that exact placement, leaving user moves and maximize alone.
+                var pos = (WindowPos)Marshal.PtrToStructure(lp, typeof(WindowPos));
+                if ((pos.flags & 3) == 1 && _deskAnchor.Dock - _deskAnchor.Gap > _deskAnchor.Bottom)
+                {
+                    var frame = _deskAnchor.Place(Scale);
+                    if (pos.x == (int)Math.Round(frame.X * Scale) &&
+                        pos.y == _deskAnchor.Bottom - (int)Math.Round(frame.Height * Scale))
+                    {
+                        pos.y = (int)Math.Round(frame.Top * Scale);
+                        Marshal.StructureToPtr(pos, lp, false);
+                    }
+                }
+            }
             else if (msg == WM_WINDOWPOSCHANGED)
             {
                 var pos = (WindowPos)Marshal.PtrToStructure(lp, typeof(WindowPos));
@@ -215,7 +255,7 @@ namespace CareyClash.App
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
                     if (!_isGlass || _isExiting) return;
-                    if (_glassDark != !Personalization("AppsUseLightTheme", true)) RebuildUiPreservingTab(_activeTab);
+                    if (Material == null && _glassDark != !Personalization("AppsUseLightTheme", true)) RebuildUiPreservingTab(_activeTab);
                     else ApplyMaterial();
                 }));
             }
